@@ -17,7 +17,7 @@ Paxini-Cap/
 ├── Recordings/         # 采集输出（data_<日期>_<序号>/），采集端与 Paxini-Align 共用
 ├── Paxini-Align/       # 下游：手套 + 可选 Quest 按相机帧时刻对齐（→ README）
 │   ├── align_capture.py    # 主程序：读 data.h5，输出 aligned_<cam>.h5
-│   └── selftest.py         # 合成数据自检 24 项，不接硬件
+│   └── selftest.py         # 合成数据自检 48 项，不接硬件
 ├── DOC/                # 文档（格式说明、时钟说明、待验证清单、标定）
 │   ├── README.md           # 文档索引 + 阅读顺序 + 维护约定
 │   ├── HDF5结构说明.md     # 逐字段说明 + 完整目录树（data.h5 的唯一权威文档）
@@ -40,19 +40,25 @@ Paxini-Cap/
 ## 0. 接手必读
 
 **当前状态**：真机（手套 + 双路相机 + Quest XRoboToolKit）已跑通；Quest 的 SDK
-时间戳时钟域尚未确认，因此跨源绝对时间对齐仍不能成立。相机标定**已决定不做**
-（E8，下游扩散模型只吃图像、不解算位姿）；标定不做，任何"距离 / 位置 / 三维"的
-结论都不成立。逐项状态见 §6 与 [`DOC/待验证清单.md`](DOC/待验证清单.md)。
-`selftest.py` 只覆盖纯逻辑
-（帧解析、行轴、配置、视图挂钩、分布力散点/示意回退）；**下游配对已有代码**：`Paxini-Align/` 把手套流按相机
-帧时刻重采样，并在通过 C8 后可选对齐 Quest（见 §5）。
+时间戳约定为主机墙钟；新采集（format 5）另带 `quest/host_unix_ns` 主机接收时刻，
+下游**默认就对 Quest 做对齐**（`--quest-align auto` 用 host，不需要 C8；summary 标
+`alignment=host`、`clock_domain_verified=false`，因为 host 验证的是主机接收轴，不是
+SDK 时钟域）。老文件没有 host 列才回退 `unix`（同样标 false）；
+要让 SDK 时钟域有实证仍可跑 C8 走 `sdk_unix`。
+相机标定**已决定不做**（E8，下游扩散模型只吃图像、不解算位姿）；标定不做，任何
+"距离 / 位置 / 三维"的结论都不成立。逐项状态见 §6 与
+[`DOC/待验证清单.md`](DOC/待验证清单.md)。
+`selftest.py` 只覆盖纯逻辑（帧解析、行轴、配置、视图挂钩、分布力散点/示意回退）；
+**下游配对已有代码**：`Paxini-Align/` 把手套流按相机帧时刻重采样，Quest 取目标时刻
+之前最近的一条整行复制（见 §5）。
 
-**数据现状（2026-11-20 核对）**：`Recordings/` 里有 4 份，逐份字段见
-[`Recordings/README.md`](Recordings/README.md)。三份 `data_20261117_{1,2,3}` 是从 Release
-样例包里补回来的，`data_20261118_1` 是本地现采。**四份的 `manifest.quest_rows` 全是 0、
-`quest.enabled` 全是 false**，即仓库里没有任何一份带 Quest 行的采集，C8 与 Quest 对齐
-在当前工作区无从复查；四份的 `env.platform` 也都是 WSL2，**没有一份来自原生 Ubuntu/V4L2
-路径**，那条路只有代码，没有留存的产物。
+**数据现状（样例为 2026-11-20 核对；2026-11-27 有本地测试）**：`Recordings/` 里的 4 份样例
+逐份字段见 [`Recordings/README.md`](Recordings/README.md)。三份 `data_20261117_{1,2,3}`
+是从 Release 样例包里补回来的，`data_20261118_1` 是本地现采。**四份样例的
+`manifest.quest_rows` 全是 0、`quest.enabled` 全是 false**；`env.platform` 也都是 WSL2，
+没有原生 Ubuntu/V4L2 样例。2026-11-27 本机测试另有 `data_20261127_1..4/9`（format 4）和
+`data_20261127_10`（format 5，带 `quest/host_unix_ns`、2264 行 Quest），都不入库；
+`_10` 是本机首份带 Quest 行的 format 5 采集，用它验证了 host 对齐。
 
 历史上的 13 份采集（2026-11-17 核对，原件已不在本工作区）里只有 4 份可用
 （`data_20261113_2 / _5 / _11`、`data_20261116_1`）；另外 8 份是采集中途被强杀的
@@ -71,16 +77,18 @@ Paxini-Cap/
 1. **采集端不做对齐。** 三条行轴 `cap/`(N) / `quest/`(Q) / `cameras/*`(M) 互相独立、
    行数永不相等，谁都不能当索引去切另一条。配对属于下游 `Paxini-Align/`。曾经有过
    一版对齐代码，已整体删除，别加回来。
-2. **只记 SDK 给的时间戳。** `cap/` 的 unix + monotonic 由 pxhandsdk 帧结构自带；
-   `quest/` 的四个由 `quest3.collect_sample` 取。不要补主机侧读数。
+2. **时间戳只记真实来源。** `cap/` 的 unix + monotonic 由 pxhandsdk 帧结构自带；
+   `quest/` 的四个 SDK 时间戳由 `quest3.collect_sample` 取；另外自 format 5 起
+   `quest/host_unix_ns` / `host_monotonic_ns` 记 **PC 接收时刻**（对齐用，不冒充设备
+   采样）。`cameras/` 的墙钟是 ffmpeg 打的。不要给手套或相机补别的主机侧读数。
 3. **分布力的 119 是坑位数，不是点数。** 每槽位按 `distribute_counts` 读，
    该值等于真正写进数组的点数。
 4. **回调线程只拷贝。** `snapshot_cap_frame` 跑在 SDK 线程里，只做 numpy 拷贝入队；
    写盘全部在主线程 `pump_and_record`。
-5. **`quest3.py` 已与 `Dex_Quest/quest3.py` 分叉。** 差异只在 `collect_sample`
-   和模块 docstring，不要再追求两份一致。
+5. **`quest3.py` 已与 `Dex_Quest/quest3.py` 分叉。** Cap 侧另有无线 ADB 配对/发现、
+   `pc_service_command()` 等逻辑，Dex 侧没有；不要再追求两份一致。
 6. **`DOC/HDF5结构说明.md` 被用户手动编辑过**，只能定点修改，禁止整份重写。
-7. **改 `cap/` 或 `quest/` 的布局必须升 `format_version`**（当前 `4`），并在
+7. **改 `cap/` 或 `quest/` 的布局必须升 `format_version`**（当前 `5`），并在
    `HDF5结构说明.md` 的版本变更表里写清改了什么。下游按版本号判断怎么读。
 8. **相机只有 V4L2 一条路。** 不要把相机经 USB/IP 转发给虚拟机或容器：UVC 的等时包
    会被丢，720p 从 30 fps 掉到 5 fps；同理也不能让两路 720p30 挤在同一个 Hub 上。
@@ -120,6 +128,7 @@ Paxini-Cap/
 
 ```bash
 cd Cap_Quest
+source ../.venv/bin/activate             # 在 Paxini-Cap/.venv 里跑
 python3.10 -m py_compile capture/*.py viewer/*.py selftest/*.py latency/*.py calib/*.py diagnostics/*.py
 python3.10 -m pyflakes capture/*.py viewer/*.py selftest/*.py latency/*.py calib/*.py diagnostics/*.py
 python3.10 selftest/selftest.py          # 应为全过
@@ -135,16 +144,34 @@ python3.10 selftest/selftest.py          # 应为全过
 | 项 | 要求 |
 |---|---|
 | 系统 | Ubuntu 22.04 / 24.04（原生安装） |
-| Python | **`python3.10`**。系统 `python3` 是 3.12，此时 `import pxhandsdk` 能过但 `hasattr(pxhandsdk,"PxCap3")` 为 False |
+| Python | **`python3.10`**。`python3` 在装了 conda 的机器上可能指向 3.12/3.14，此时 `import pxhandsdk` 能过但 `hasattr(pxhandsdk,"PxCap3")` 为 False；一律显式写 `python3.10` |
 | 手套 SDK | `pxhandsdk 1.0.0.0`，`dpkg -i` 装到 `/usr/lib/python3/pxhandsdk` |
-| Python 包 | `numpy>=1.24` / `h5py>=3.8` / `pyyaml>=6` / `matplotlib>=3.7` / `xrobotoolkit-sdk`，用 `python3.10 -m pip install --user -r requirements.txt` |
+| Python 包 | `numpy>=1.24` / `h5py>=3.8` / `pyyaml>=6` / `matplotlib>=3.7` / `xrobotoolkit-sdk`，装在 `Paxini-Cap/.venv` 里（建法见下） |
 | 延迟测量额外包 | `opencv-python` / `qrcode[pil]`（生成并解码二维码，只有 `latency/` 用；已在 `requirements.txt` 里） |
 | 回放 | `matplotlib`（随 requirements 装）；窗口模式还要 `python3.10-tk`，`--html` 不需要 |
 | 系统工具 | `v4l-utils`（`v4l2-ctl`，排查相机）、`libgl1`（`opencv-python` 依赖）、`adb`（Quest） |
 | ffmpeg | **5.0 以上**，需带 `v4l2` 输入、`-fps_mode`、`ffprobe`。apt 的 22.04 版是 4.4.2，**没有 `-fps_mode`，跑采集会在相机启动那一步失败**，必须换静态版，装法见 §1.1 |
 
-不要用 `python3.10 -m venv`：这个环境里 ensurepip 会失败，直接用系统 3.10 加
-`--user` 装包。
+### 1.0 Python 环境：`Paxini-Cap/.venv`（只做一次）
+
+```bash
+# 从仓库根目录执行
+cd Paxini-Cap
+# 用系统解释器建，避免 conda/旧 venv 的 python3.10 抢先
+/usr/bin/python3.10 -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install --ignore-installed -r requirements.txt
+python3.10 -c "import pxhandsdk; print('PxCap3:', hasattr(pxhandsdk,'PxCap3'))"   # 必须 True
+```
+
+- **必须 `--system-site-packages`**：`pxhandsdk` 是 deb 装到
+  `/usr/lib/python3/pxhandsdk/dist-packages`，纯 venv / conda 都看不到它，手套会起不来。
+- **必须 `--ignore-installed`**：否则 pip 会复用 `~/.local` 里的 numpy，回放 matplotlib
+  又会被其他工程带崩（`_ARRAY_API not found`）。
+- 之后每个新终端先 `source Paxini-Cap/.venv/bin/activate`；`Cap_Quest/`、`Paxini-Align/`、
+  `py_demo/` 共用这一个环境。`Paxini-Dex/.venv` 是另一套，别混用。
+- `PxCap3` 不是 `True` 时不用重建，软链一次：
+  `ln -sfn /usr/lib/python3/pxhandsdk/dist-packages/pxhandsdk .venv/lib/python3.10/site-packages/`。
 
 ### 1.1 ffmpeg：换静态版（必做一次）
 
@@ -173,6 +200,13 @@ ffmpeg -hide_banner -h full | grep -c fps_mode    # 非 0
 `Unrecognized option 'fps_mode'`，表现为相机一路起不来、`data.h5` 里没有
 `cameras/`，很容易误判成 USB 带宽问题。
 
+机器上已有别的软件自带的 5.0+ 静态版时，`wget` 这一步可以省掉：把它的 `ffmpeg` 和
+`ffprobe` **两个一起**复制到 `/opt/ffmpeg-7.0.2/`，再建同样的软链。两个必须同版本，
+用 `ffmpeg -version` / `ffprobe -version` 核对。
+
+装完由 `PATH` 生效；也可以不改系统目录，改用 `--ffmpeg /opt/ffmpeg-7.0.2/ffmpeg` 或
+`export FFMPEG=...` 指给单个程序（采集、回放、延迟测量三个入口都认）。
+
 **不要用 `-nostdin`。** ffmpeg 7 带 `-nostdin` 时会吞掉第一次 SIGINT，容器收不了尾
 （详见 [`agent/pitfalls.md`](../agent/pitfalls.md)）；代码里已经去掉，靠
 `stdin=DEVNULL` 达到同样效果。
@@ -188,27 +222,42 @@ Quest 数据链路不是只装一个 Python 包就能工作。开始采集前必
 | PC Service | 已安装 `XRoboToolkit_PC_Service_1.0.0_ubuntu_22.04_amd64.deb`，`RoboticsServiceProcess` 常驻运行 |
 | Python SDK | `xrobotoolkit-sdk` 必须装在采集程序使用的同一个 `python3.10` 环境中 |
 | Quest APK | APK 位于 `sdk/xrobotoolkit/XRoboToolkit-Quest-1.0.1.apk`，包名为 `com.xrobotoolkit.client.quest`；二进制未入库，下载与校验见 [`sdk/README.md`](sdk/README.md) |
-| 网络 | Quest 与运行 PC Service 的主机位于可互通的局域网；首次配置时无线 ADB 默认使用 `5555` |
-| 头显设置 | 进入 XRoboToolKit 后保持 APK 运行，并开启 **Tracking** 和 **Send**；手柄需要唤醒 |
+| 网络 | Quest 与运行 PC Service 的主机位于可互通的局域网；无线 ADB 端口由 mDNS 发现（旧式 `adb tcpip 5555` 仅作兼容） |
+| 头显设置 | 进入 XRoboToolKit 后保持 APK 运行，并开启 **Tracking** 和 **Send**；手柄需要唤醒。**采集期间必须戴上并解锁头显**，否则 APK 暂停、Quest 数据全零，10 s 后会中止 |
+| 无线 ADB（可选） | 头显里打开 **Wireless debugging**；采集加 `--quest-wireless`，配对码按提示输入，端口由 mDNS 发现，失败回退 USB |
 
-PC Service 不会开机自启，采集程序默认也不会替你启动。每次开始 Quest 采集前，先在一个终端运行：
+PC Service 不会开机自启。两种起法，二选一：
+
+**A. 手动起**（任意 shell 都行；脚本没有 shebang，bash 会兜底）：
 
 ```bash
 cd /opt/apps/roboticsservice
-./runService.sh
+bash ./runService.sh
 ps -eo pid,cmd | grep '[R]oboticsServiceProcess'
 ```
 
+**B. 让采集程序代起**：在采集命令里加 `--start-pc-service`，它会用 `bash` 跑同一个脚本
+（完整命令见 [`Cap_Quest/QUICKSTART.md`](Cap_Quest/QUICKSTART.md)）。
+
 `runService.sh` 自己设置动态库、Qt 插件和 QML 路径，并以后台进程启动
 `RoboticsServiceProcess`。不要只运行 `RoboticsServiceProcess`，也不要运行 `run3D.sh`
-（没有显示环境时会失败）。PC Service 监听 `*:63901` 和 `127.0.0.1:60061`；
+（没有显示环境时会失败）。
+
+**这个脚本没有 shebang**（首行是 `DIR=$(...)`，且用了 bash 的 `BASH_SOURCE`），所以不能
+被 `execve` 直接执行：shell 里 `./runService.sh` 能跑是因为 bash 自己兜底，而 Python 的
+`subprocess.Popen([script])` 会报 `Exec format error`。`--start-pc-service` 因此固定用
+`bash` 调用它（`quest3.pc_service_command()`），别再改回直接 exec。
+
+PC Service 监听 `*:63901` 和 `127.0.0.1:60061`；
 Quest 跟踪数据通过局域网进入前者，所以头显和主机必须在同一个可达网段，主机防火墙
 要放行 63901。
 
-安装并确认 Python SDK 可用：
+安装并确认 Python SDK 可用（装进 `Paxini-Cap/.venv`，见 §1.0；在仓库根目录执行）：
 
 ```bash
-python3.10 -m pip install --user xrobotoolkit-sdk
+cd Paxini-Cap
+source .venv/bin/activate
+pip install xrobotoolkit-sdk
 python3.10 -c "import xrobotoolkit_sdk; print('xrobotoolkit_sdk OK')"
 ```
 
@@ -216,6 +265,7 @@ python3.10 -c "import xrobotoolkit_sdk; print('xrobotoolkit_sdk OK')"
 
 ```bash
 cd Paxini-Cap/Cap_Quest
+source ../.venv/bin/activate
 python3.10 capture/quest3.py --duration 10
 ```
 
@@ -245,6 +295,9 @@ PC Service、Quest Wi-Fi、APK 的 Tracking/Send 开关和手柄唤醒状态。
 ## 3. 安装（只做一次）
 
 ```bash
+# 在仓库根目录执行
+cd Paxini-Cap
+
 # 系统依赖
 sudo apt install -y python3.10-tk v4l-utils libgl1
 
@@ -254,8 +307,9 @@ sudo /usr/share/pxhandsdk/scripts/setup-serial-access.sh
 sudo usermod -aG dialout "$USER"
 # 重新登录让 dialout 生效
 
-# Python 依赖（含延迟测量用的 opencv / qrcode）
-python3.10 -m pip install --user -r requirements.txt
+# Python 依赖（含延迟测量用的 opencv / qrcode）——先按 §1.0 建好并使用 venv
+source .venv/bin/activate          # 已在 Paxini-Cap/ 下
+pip install --ignore-installed -r requirements.txt
 
 # ffmpeg 5.0+（apt 的 4.4.2 不够），见 §1.1
 ```
@@ -277,7 +331,7 @@ python3.10 -m pip install --user -r requirements.txt
 
 | 缺口 | 状态 | 后果 |
 |---|---|---|
-| Quest 时间域 | XRoboToolKit 采集已跑通，C8 未定 | `sdk_timestamp_ns` 属于哪个时钟未定，跨源绝对时间对齐仍不能成立 |
+| Quest 时间域 | SDK 戳约定为主机墙钟；新采集用 host 接收时刻（C8 仍未跑） | 下游默认 `auto` → host，summary 标 `alignment=host`、`clock_domain_verified=false`（C8 的 SDK 时钟域仍未验证）；老文件回退 `unix`（false）；要 SDK 实证就跑 C8 走 `sdk_unix` |
 | 相机标定 | **已划出范围**（E8） | 下游扩散模型只吃图像、不算位姿，因此不做。代价是不做任何"距离 / 位置 / 三维"结论 |
 | 手套零点标定 | 代码已有，无真机记录 | 关节角零点可能是偏的，默认阈值待 `info` 噪声底复核 |
 
@@ -290,9 +344,11 @@ python3.10 -m pip install --user -r requirements.txt
 1. **`Paxini-Align/`（已实现，2026-11-17）**：相机时间戳为采样网格，减去实测 Δ 后
    把手套流线性插值到该时刻，一行一个训练样本；输出 `aligned_<cam>.h5`，含取图用的
    `frame_index` 与插值跨度质量列。用法与字段见 [`Paxini-Align/README.md`](Paxini-Align/README.md)。
-   2026-11-18 增加可选的 Quest 因果对齐：只有通过 C8 报告且源时间戳质量达标时才启用，
-   取目标时刻之前最近样本并复制完整 `quest/` 数据组。C8 解决时钟域，**不等于 Quest
-   采样链路延迟已标定**。两路相机不同步（cam1 最近帧偏差半帧），要严格同帧就各跑一次。
+   Quest **默认参与对齐**：新采集 `--quest-align auto` 用 `quest/host_unix_ns`
+   主机接收时刻，老文件回退 `unix` 把 SDK 戳当主机墙钟；都取目标时刻之前最近的一条
+   整行复制，滞后逐行记在 `quest/age_ms`；没有 Quest 数据的采集自动跳过。要 SDK
+   时钟域实证就跑 C8 再走 `sdk_unix`。C8/host 都**不等于 Quest 采样链路延迟已标定**。
+   两路相机不同步，cam1 取前驱会有 0~一帧的滞后，要严格同帧就各跑一次。
 2. **相机延迟 Δ 现场实测**（不是标定，别混）：改分辨率、帧率、codec、USB 口、机器之后
    重跑 `latency/`，下游从台账取最近一次合格值。扩散模型对观测-动作错帧比人眼敏感得多，
    便宜但漏了要重采。

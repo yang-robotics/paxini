@@ -53,13 +53,15 @@ ffmpeg 让每帧 pts 直接取主机墙钟并原样写进容器，停止后用 `
 
 ```bash
 cd Paxini-Cap/Cap_Quest
+source ../.venv/bin/activate          # 每个新终端都要
 python3.10 capture/collect_cap.py --list-devices
 ```
 
 ffmpeg 需要 5.0 以上（要 `-fps_mode`）。当前 Ubuntu 机器已经把静态版装在
 `/usr/local/bin`，`--list-devices` 会直接打印 `7.0.2-static`，**不用再 export
-`FFMPEG`**。换一台机器时才按 [`../README.md` §1.1](../README.md) 换静态版，或者
-`export FFMPEG=/path/to/ffmpeg-5-or-newer` 指过去。
+`FFMPEG`**。换一台机器时才按 [`../README.md` §1.1](../README.md) 换静态版，或者用
+`--ffmpeg /path/to/ffmpeg-5-or-newer` / `export FFMPEG=...` 指过去。查找顺序是
+`--ffmpeg` → `$FFMPEG` → `PATH`。
 
 `--list-devices` 打印串口（含 USB VID:PID 与 by-id）、视频设备和 ffmpeg 版本。
 先确认两件事：
@@ -69,11 +71,16 @@ ffmpeg 需要 5.0 以上（要 `-fps_mode`）。当前 Ubuntu 机器已经把静
 - **V4L2 节点数量对得上**。两路 MASTER Camera 应各有一个 `index 0` 采集节点；
   一个都没有说明相机没被内核识别，先 `v4l2-ctl --list-devices` 看设备在不在。
 
-确认无误后再运行：
+确认无误后再运行（三路全采）：
 
 ```bash
-python3.10 capture/collect_cap.py --cap-side right --pose-source controller --pose-side right
+python3.10 capture/collect_cap.py \
+  --cap-side right --pose-source controller --pose-side right \
+  --start-pc-service
 ```
+
+`--start-pc-service` 会用 `bash` 拉起 `/opt/apps/roboticsservice/runService.sh`；PC Service
+已经在跑时直接复用。不要加 `--no-quest`，那是只采手套 + 相机的模式。
 
 常见变体：
 
@@ -84,23 +91,57 @@ python3.10 capture/collect_cap.py --no-quest           # 没有头显时只采�
 python3.10 capture/collect_cap.py --camera-mode none   # 不录视频
 ```
 
-**三个来源各自启动，互不等待**（2026-11-20 起）。启动只有两类处置：
+**启动分两段：先待机就绪，再按键开录**（2026-11-27 起）。
+**配置了就算必需**：哪一路停了，整场录制就中止。
 
 ```text
-手套       必需。连接/启动失败 → 直接按启动失败退出，不生成 data.h5
-相机       每路独立。起不来或超时只让这一路失败，记进 manifest.cameras
-Quest      可选。PC Service / ADB / 轮询起不来只告警，继续采手套与相机
+手套       始终必需。连接/启动失败 → 按启动失败退出，不生成 data.h5
+相机       由 --camera-mode 决定。任一路打不开或等不到首帧 → 启动失败退出
+Quest      由 --no-quest 决定。装配失败（PC Service / ADB / SDK）→ 启动失败退出
 ```
 
-不再有「先等 Quest 连续 3 帧 pose，再起相机，再起手套」的串行等待：那会让一个没戴头显
-的会话白等 120 秒，而相机其实早就该开录了。现在三路都在采集循环开始前各自启动，
-**就绪检测搬进采集循环**（10 Hz 轮询），所以：
+待机顺序（`StartGate`）：
 
-- 相机仍需确认真的出帧（否则会录出 0 帧 mkv），判据是「连续 `--camera-ready-samples`
-  帧有进度」，超过 `--camera-start-timeout` 只停掉这一路并写 `camera_errors`；
-- Quest 超过 `--quest-start-timeout` 没有有效 pose 只打一条警告，后到的样本照样入表；
-- 三路的起止时刻必然不同，manifest 分别记 `hand.first/last_timestamp_unix_ns`、
-  `cameras.per_camera.<id>.first/last_timestamp_unix_ns`、`quest.first/last_sdk_timestamp_ns`。
+1. Quest poller 与手套连续采集先跑起来；
+2. 等到 `--quest-ready-samples` 条**选定位姿**连续有效，同时手套真实出帧；
+   位姿静止不会撤回就绪（静止是合法数据）；
+3. 这时才 `camera.start()`，等每路首帧（`--camera-start-timeout` 默认 15 s，实测 1–2.5 s）；
+4. 终端打印「准备完毕」，等你按**任意一个键**（不用回车）；
+5. 按键才创建 `data.h5`、清空 Quest/手套的待机缓冲、开始写行；相机继续录。
+
+所以：
+
+- **Quest/手套没有按键前的行**。待机期丢弃了多少记在
+  `manifest.quest.standby_samples_discarded` / `manifest.hand.standby_frames_discarded`。
+- **相机 mkv 有按键前的预录**（相机先起是历史行为，也是“就绪=真的出图”的代价）。
+  `manifest.cameras.per_camera.<id>.pre_roll_s` 记这段长度；下游 Align 按公共窗口
+  丢掉，不影响对齐产物。
+- `data.h5` 只在按键后创建；待机期按 Ctrl+C **删掉本次输出目录、只在日志说明**，不会生成 `data_*` 空目录或失败工件。
+- 非 TTY（nohup/管道）必须加 `--no-wait`（就绪后自动开始），否则启动前直接报错。
+- `--duration` 从按键那刻开始计时。
+
+启动阶段之后，运行期检查（`RuntimeMonitor`）继续跑：
+
+| 检查 | 频率 | 判据 | 处置 |
+|---|---|---|---|
+| 相机进程 | 1 Hz | `process.poll()` 非空 | 中止整场 |
+| 相机出帧 | **0.5 Hz** | 启动宽限（`--camera-start-timeout`，15 s）过后 4 s 进度不增长；从没出过帧也走这一条 | 中止整场 |
+| Quest 轮询 | 1 Hz | `failure` 非空；或 5 s 内 `samples` 不增长（线程卡在 SDK 调用里） | 中止整场 |
+| Quest 数据有效性 | 1 Hz | 启动 10 s 宽限后 `valid_samples` 仍为 0；或出过有效数据后 5 s 不更新 | 中止整场 |
+| **Quest 选定位姿冻结** | 1 Hz | 选定位姿连续 **1 s** 逐位不变；**只 warn**（静止是合法数据，SDK 没有 per-controller tracked 接口） | 记 manifest，不中止 |
+| 手套出帧 | 每帧记时刻 | 连续 3 s 无新帧（没有宽限期） | 中止整场 |
+
+中止不是崩溃：走 `abort_recording()` → `STOP_EVENT` → 正常收尾（排空队列、停相机、
+回填视频时间戳、写 manifest），`manifest.error` / `manifest.runtime.abort_reason`
+写明原因，退出码 2。所以「中止」的产物是可读的，不是半份垃圾。
+
+`cameras.first_frame_s` 现在是「`camera.start()` → 第一帧」的秒数（启动闸门实测），
+不再受运行期 0.5 Hz 采样限制；`pre_roll_s` 是「第一帧 → 按键」。
+
+**没配置的源不检查**：`--camera-mode none` 时相机列表为空，一条相机检查都不会跑；
+`--no-quest` 时压根没有轮询线程。三路的起止时刻仍然不同，manifest 分别记
+`hand.first/last_timestamp_unix_ns`、`cameras.per_camera.<id>.first/last_timestamp_unix_ns`、
+`quest.first/last_sdk_timestamp_ns`。
 
 `--skip-adb` 可跳过 ADB，但必须自己先打开 XRoboToolkit 并开启 Tracking 和 Send。
 
@@ -109,19 +150,19 @@ Quest      可选。PC Service / ADB / 轮询起不来只告警，继续采手�
 `--pose-side left|right` 覆盖。选择手别只影响 provenance 和相机命名，手套原始字段
 原样保存，不做镜像或符号转换。
 
-启动在创建 `data.h5` 之前失败时，程序保留本次目录并写
-`startup_failure.json`，同时保留 `cameras/*.log`、完整 ffmpeg 命令和日志末尾；
-不会生成伪造 HDF5。若 `--output-dir` 原本已存在，诊断写到旁边的新目录，不污染旧数据。
+启动在创建 `data.h5` 之前失败时，诊断写到输出目录父级的 `_startup_failures/`
+（默认 `Recordings/`）；细节和退出码见 §4.2。
 
 #### 没有一键脚本（2026-11-20 起）
 
 原来有一份 `scripts/run_capture_noquest.sh`，把「找 ffmpeg → 查串口 → 关 NTP → 起采集 →
 读 manifest 核对行数」串成一条命令。2026-11-20 删除：它维护的东西（ffmpeg 位置、设备节点、
-参数拼装）与 `collect_cap.py --help` 完全重复，而且三源解耦之后启动条件不再是「先查齐再跑」，
-脚本那套前置检查反而会挡住合法的部分采集（比如只接一路相机）。
+参数拼装）与 `collect_cap.py --help` 完全重复。2026-11-27 起启动闸门已经内置在程序里
+（Quest/手套真的出数、相机真的出首帧才提示按键），更不需要外面再查一遍；脚本那套前置
+检查反而会挡住合法的部分采集（比如只接一路相机）。
 
 现在就是两条命令，顺序别改（ffmpeg 已装在 `/usr/local/bin`，换机器才需要
-`export FFMPEG=...`）：
+`--ffmpeg ...` 或 `export FFMPEG=...`）：
 
 ```bash
 sudo timedatectl set-ntp false
@@ -129,8 +170,8 @@ python3.10 capture/collect_cap.py --no-quest          # 没有头显时
 ```
 
 要采固定时长加 `--duration 60`，要边采边看加 `--view`，其余参数一律以 `--help` 为准。
-采完怎么判合格（行数、`row_mismatch`、每路帧数、视频体积）见 §4 与 `../QUICKSTART.md` 的
-「合格检查」。
+采完怎么判合格（行数、`row_mismatch`、每路帧数、视频体积）见 §4 与
+[`QUICKSTART.md`](QUICKSTART.md) 的「5. 检查产物」。
 
 #### 换一台机器要改什么
 
@@ -139,12 +180,41 @@ python3.10 capture/collect_cap.py --no-quest          # 没有头显时
 
 | 项 | 本机现状 | 别人怎么办 |
 |---|---|---|
-| Python | 系统 `python3` 是 3.12，`PxCap3` 只在 `python3.10` 里 | 用 `python3.10`（或 `PYTHON=` 指定） |
+| Python | 系统 `python3` 是 3.12，`PxCap3` 只在 `python3.10` 里 | 用 `Paxini-Cap/.venv`（`--system-site-packages`，见 [`../README.md` §1.0](../README.md)），每个新终端先 `source ../.venv/bin/activate` |
 | 手套 SDK | `pxhandsdk 1.0.0.0` 已 `dpkg` 装 | 装 SDK + `setup-serial-access.sh` + 重登让 `dialout` 生效 |
 | ffmpeg | 静态版 7.0.2 在 `/usr/local/bin` | 5.0 以上，需带 `v4l2` 输入与 `-fps_mode`，装法见 [`../README.md` §1.1](../README.md) |
 
 相机走 `/dev/videoN`，节点序号可能随机（两路同型号尤其明显），所以默认 `auto` 每次
 自己枚举；要钉死就写 `--camera-0 /dev/video2 --camera-1 /dev/video0`。
+
+### 1.1 首次连接 Quest 3S（只做一次）
+
+1. 手机 Meta Horizon → 设备 → 头显设置 → 开发者模式；头显里再打开 **Wireless debugging**。
+2. USB-C 数据线连 PC，戴着头显，在 **允许 USB 调试** 对话框里点允许（可勾“始终允许”）。
+3. 确认连接：`adb devices -l` 状态必须是 `device`；`unauthorized` 说明头显里还没点允许。
+4. 装 APK：
+   ```bash
+   adb install -r ../sdk/xrobotoolkit/XRoboToolkit-Quest-*.apk
+   adb shell pm path com.xrobotoolkit.client.quest   # 有 package: 才算装上
+   ```
+5. 启动 APK：
+   ```bash
+   adb shell monkey -p com.xrobotoolkit.client.quest \
+     -c android.intent.category.LAUNCHER 1
+   ```
+6. APK 内开启 **Tracking** 和 **Send**，唤醒手柄；头显与 PC 连同一 Wi-Fi 网段
+   （PC Service 监听 `63901`，防火墙要放行）。
+
+不插 USB 线时，头显必须先开 Wireless debugging 并保持唤醒，然后：
+
+```bash
+python3.10 capture/collect_cap.py --quest-wireless --duration 60 --start-pc-service
+```
+
+程序先复用已连接的无线 ADB，再用 mDNS 找已配对的连接，失败才提示输入头显上的 6 位
+配对码；端口自动发现，找不到/配对失败会回退 USB。只想单独配对：
+`python3.10 capture/quest3.py --pair`。`prepare_quest()` 负责装/启动 APK；
+`--start-pc-service` 只负责启动 PC Service。
 
 ## 2. 时间戳
 
@@ -167,8 +237,8 @@ python3.10 capture/collect_cap.py --no-quest          # 没有头显时
 
 手套的 `timestamp_unix_ns` 和 ffmpeg 的 pts 都是墙钟，会被校时 step 改写——NTP
 守护进程、虚拟化层的宿主时间同步都做这件事，开机、休眠唤醒、偏移超阈值时都可能
-触发。本机实测采集期间出现过 **2~5 秒**的多次跳变。Quest 那四个值不受影响，因为
-还不知道它们属于哪种钟（见 §2 与待验证清单 C8）。
+触发。本机实测采集期间出现过 **2~5 秒**的多次跳变。Quest 那四个值约定为主机墙钟
+（未经 C8 实证，见 §2 与待验证清单 C8），因此下游对齐也受同一套跳变影响。
 
 采集端**不再检测也不再修正**：原始时间戳原样落盘，跳没跳由下游判断（对比同一台
 机器的 `timestamp_unix_ns` 与 `timestamp_monotonic_ns` 即可看出）。想少踩这个坑：
@@ -188,12 +258,15 @@ sudo timedatectl set-ntp false      # 采完再 set-ntp true
 其余字段把整个样本都存下来，不受 `--pose-source` 影响。**一次轮询 = 一行**，
 没采到就是没有这一行。
 
-四列时间戳都是 SDK 给的，我们不再追加主机侧读数。因为 `sdk_timestamp_ns` 的
-时钟域官方没写，所以不能直接和手套的单调钟相减——先验证域，再谈对齐。
+四个 SDK 时间戳原样保留；**自 format_version 5 起** `quest/` 另有
+`host_unix_ns` / `host_monotonic_ns` 两列：`QuestPoller` 在
+`XrtReader.collect_sample()` 前后各读一次主机钟、取中点写行，表示**这条样本在 PC 上
+可用的时刻**（与相机/手套同一把尺，不冒充头显采样时刻）。下游 Align 用
+`--quest-align host`（新采集默认 `auto` 会选它）直接对齐，不需要 C8 报告；老文件没有
+这两列，仍走 `unix` / `sdk_unix`。
 
-四个值连同位姿、按键一起在 `quest3.py` 的 `XrtReader.collect_sample()` 里取好并
-返回；`collect_cap.py` 的 `QuestPoller` 只入队、只写行，不调 SDK getter。
-**要加/改 `quest/` 的时间列，改 `quest3.py`。**
+`quest3.py` 负责取四个 SDK 时间戳；`collect_cap.py` 的 `QuestPoller` 负责入队、追加
+主机接收时刻、写行。
 
 ## 4. 输出
 
@@ -207,7 +280,7 @@ sudo timedatectl set-ntp false      # 采完再 set-ntp true
 ```
 
 `.log` 是 ffmpeg 的 stderr，`.progress` 是 `-progress` 输出，都用来看相机是否真的
-在出帧，可以删。启动失败时同目录还会有 `startup_failure.json`，且不会创建
+在出帧，可以删。启动失败时诊断在输出目录父级的 `_startup_failures/`（默认 `Recordings/_startup_failures/`），不会创建
 `data.h5`；看到该文件表示本次不是成功采集。
 
 ### 4.1 `data.h5`
@@ -224,18 +297,59 @@ HDF5 只存索引性质的时间戳。
 
 | 字段 | 内容 |
 |---|---|
-| `rows` / `quest_rows` | 手套帧数 N / Quest 样本数 Q |
+| `started_at` / `ended_at` | **按键开始**的本地时间 / manifest 写出时刻 |
+| `rows` / `quest_rows` | 手套帧数 N / Quest 样本数 Q（都不含待机期） |
+| `quest.valid_rows` | 真正带 tracking 数据的 Quest **已写入**行数（`sdk_timestamp_ns > 0` 或 `tracked`）；全 0 说明头显没戴/APK 暂停 |
 | `actual_rate_hz` | 按首末帧**单调钟**跨度算的实际频率 |
-| `duration_s` / `sample_span_s` | 墙钟耗时 / 手套首末帧跨度 |
+| `duration_s` / `sample_span_s` | 从按键算起的墙钟耗时 / 手套首末帧跨度 |
 | `alignment` | 固定 `none (raw per-source timestamps only)` |
-| `hand` | 手别 `side`、Quest 请求手别 `pose_side_requested`、串口、SN、SDK/固件版本、故障、回调耗时、队列溢出、**首末帧时刻** `first/last_timestamp_unix_ns` 与 `first/last_timestamp_monotonic_ns` |
-| `quest` | enabled、rows、samples_dropped、轮询次数与超时、**就绪** `ready` / `ready_wait_seconds` / `timed_out`、setup_error、**首末 SDK 时间戳** `first/last_sdk_timestamp_ns`（域未验证，只作增量参考） |
-| `cameras` | 每路设备、帧数、分辨率、实际 fps、时间窗、错误、`ready_at_s`；汇总 `ready` / `timed_out` / `ready_wait_seconds` |
+| `session` | `started_at` / `started_unix_ns` / `started_monotonic_ns`（按键）、`ready_wait_s`、`key_wait_s`、`auto_start`（`--no-wait`）、待机丢弃数 |
+| `hand` | 手别 `side`、Quest 请求手别 `pose_side_requested`、串口、SN、SDK/固件版本、故障、回调耗时、队列溢出、`standby_frames_discarded`、**首末帧时刻** `first/last_timestamp_unix_ns` 与 `first/last_timestamp_monotonic_ns` |
+| `quest` | enabled、rows、`valid_rows`、`first_sequence` / `last_sequence`、`standby_samples_discarded`、`first/last_host_unix_ns`、`first/last_host_monotonic_ns`、`selected_pose`（判据、待机/运行期变化次数、`stale_warn_s`、`stale_max_s`、`stale_warnings`）、samples_dropped、轮询次数与超时（`poller_overruns`）、`poller_alive`、**`errors`**、**首末 SDK 时间戳**（域未验证） |
+| `cameras` | 每路设备、帧数、分辨率、实际 fps、时间窗、错误、`first_frame_s`（`camera.start()`→首帧）、`pre_roll_s`（首帧→按键）、`duplicate_timestamps`（相邻同戳帧数；Align 去重）；汇总 `first_frame_s` |
+| `runtime` | `abort_reason`、`configured_sources`、出帧检查频率与各自停滞阈值（含 `quest_valid_*`、`quest_pose_*`）、`camera_stalls` / `glove_stalls` |
 | `verify` | 行数自检（`row_mismatch` 必须为空） |
 | `env` | python / numpy / h5py / ffmpeg 版本 |
 
 `verify.row_mismatch` 非空说明某组数据集首维和自己的行数不一致，这种文件能打开，
 但下游按行取数会整体错位。
+
+#### 产物自检
+
+```bash
+python3.10 - <<'PY'
+import json
+from pathlib import Path
+m = sorted(Path("../Recordings").glob("data_*/manifest.json"),
+           key=lambda p: p.stat().st_mtime)[-1]
+d = json.loads(m.read_text(encoding="utf-8"))
+print("目录:", m.parent)
+print("手套:", d["rows"], "Quest:", d["quest_rows"],
+      "有效 Quest:", d["quest"].get("valid_rows"), "频率:", d["actual_rate_hz"])
+print("错误:", d["error"], "行数不一致:", d["verify"]["row_mismatch"])
+print("Quest 时间源:", d["quest"].get("timestamp_source"),
+      "host 首末:", d["quest"].get("first_host_unix_ns"),
+      d["quest"].get("last_host_unix_ns"))
+for name, cam in d["cameras"]["per_camera"].items():
+    print(name, cam.get("frames"), cam.get("actual_fps"), cam.get("error"),
+          "duplicate_timestamps=", cam.get("duplicate_timestamps", 0))
+PY
+```
+
+手套行数非零；采了 Quest 时 `quest_rows` / `valid_rows` 非零；两路相机有帧；
+`row_mismatch` 为空。format 5 的 Quest 带 `host_unix_ns` / `host_monotonic_ns`，
+`timestamp_source` 为 `sdk_provided + host_receive`。相机的 `duplicate_timestamps>0`
+不阻塞：采集端只计数，Align 保留首帧、跳过重复帧并 warn；改动前的采集（如 `_10`）
+manifest 没有该字段，脚本打印 0，以 Align 的 warn/summary 为准。要验证实际对齐质量：
+
+```bash
+python3.10 ../Paxini-Align/align_capture.py <采集目录> --dry-run
+```
+
+启动失败时诊断在输出目录父级的 `_startup_failures/<时间戳>_<原因>/startup_failure.json`
+（默认 `Recordings/`；没有 `data.h5`，不占 `data_*` 编号），先看 `error`、
+`command_text`、`log_tail`。退出码：`0` 正常，`2` 启动失败或中止，`130` 第二次
+`Ctrl+C` 强制结束；待机期按 Ctrl+C 只清掉本次输出目录，不写失败工件。
 
 ### 4.3 回放
 
@@ -258,6 +372,8 @@ python3.10 viewer/visualize.py ../Recordings/data_<日期>_<序号> --save-png r
 - `--html` 导出 `viewer.html`，手套/Quest 数据内嵌，双击就能看，方便发给别人；视频除外
   —— 转码后的 mp4 放在同级的 `preview/` 下，拷给别人时要连目录一起拷
 - `--save-png` 用 Agg 渲染首帧，无显示器也能出图
+- `xdg-open` 报 `GLIBCXX_...` / `libproxy` 之类是桌面环境（常见于 snap 版 VS Code）的
+  问题，和采集/viewer 无关；直接用浏览器打开导出的 `viewer.html` 即可
 
 #### 分布力空间散点图
 
@@ -311,19 +427,25 @@ python3.10 viewer/visualize.py ../Recordings/data_<日期>_<序号> --save-png r
 - 当前 sequence、SDK 相对时间、主位姿与四元数、追踪状态、手柄输入和手部关节数；
 - 缺失 SDK 时间戳保留断点；整列不可用时降级为轮询 sequence，并明确提示。
 
-**Quest 与手套/相机未做跨源时间对齐。** 页面共用播放/暂停和倍速控件，但 Quest
-使用自身归一化进度；页面顶部、Quest 分区和 Tk 摘要都会显示这一限制。原因是 C8
-尚未确认 `sdk_timestamp_ns` 的时钟域，不能按真实同一时刻配对。
+**Quest 默认用 `--quest-align auto`**：新版 `data.h5` 有 `quest/host_unix_ns`，
+就用**主机接收时刻**画在与手套相同的相对秒轴上（页面标「已按主机接收时刻对齐」，
+不需要 C8）；老文件没有这两列才回退 `unix`（把 SDK 戳当主机墙钟，标「未经 C8 验证」）。
+`--quest-align host` 强制主机接收时刻，`sdk_unix` 才走 C8 报告并标「已按 C8 验证」。
 
-默认 `none` 模式把 Quest 位置/四元数曲线映射到 `0%~100%` 归一化横轴，使图宽和
-游标与手套主图对齐，并复用主网格列宽和绘图边距，使横轴左右边界与“合力模长 B”
-完全一致；这不代表物理时间。`sdk_unix` 模式改用与手套相同的相对 Unix 秒轴。
-3D 轨迹固定放在右侧。
+老 format 4 文件没有 host 列时 `auto` 会回退 `unix`；`unix` 也按 Unix 墙钟秒绘制
+（不是归一化进度），所以会看到已知的约 +2 s 偏移——这正是这条老路径未验证的偏移。
+需要归一化进度就显式 `--quest-align none`。
+
+`--quest-align none` 才保留独立时间轴：位置/四元数曲线映射到 `0%~100%` 归一化横轴，
+图宽和游标与手套主图对齐，但**不代表物理时间**。3D 轨迹固定放在右侧。
+
+注意回放读的是**原始 `data.h5`**，不是 `aligned_<cam>.h5`；这里的「对齐」只是显示时
+按参数换算横轴，不重采样，也不反映下游产物里的逐行配对结果。
 
 `pose_6d` 是选定主位姿的紧凑表示：`x,y,z` 是米制位置，`qx,qy,qz,qw` 是姿态
 四元数；它不是手部 26 关节骨架，也不代表已经做过相机/手套空间外参标定。
 
-#### C8 时钟探针与可选对齐
+#### C8 时钟探针（可选；新采集已不需要）
 
 先运行独立探针。它只写 `clock_probe/run_<时间>/samples.jsonl` 和 `report.json`，
 不会修改 `data.h5`：
@@ -336,11 +458,13 @@ python3.10 diagnostics/quest_clock_probe.py \
 
 报告检查有效时间戳覆盖率、探针有效时长、时间戳倒退、长时间重复冻结、相对主机
 Unix 时钟的残差和时钟斜率。默认阈值为有效覆盖 ≥95%、有效时长 ≥目标的 95%、
-同一时间戳连续重复 ≤10 个轮询周期、残差中位数 ≤10 ms、p99 ≤30 ms、
-斜率误差 ≤100 ppm。
+**同一时间戳持续 ≤1 s**、残差中位数 ≤10 ms、p99 ≤30 ms、斜率误差 ≤100 ppm。
+重复判据按持续时长算，不按连续行数：120 Hz 轮询下同一时间戳重复 20 多行（≈0.2 s）
+是正常的，只有持续超过 1 s 才判时钟冻结。
 
 现有 `data_20261118_1` 不满足文件级门控：有效时间戳比例 90.4%，最长同一时间戳
-连续重复 5472 次，因此即使提供一份通过的时钟探针报告，查看器也会拒绝对齐该文件。
+连续重复 5472 次（120 Hz 下约 45 s），因此即使提供一份通过的时钟探针报告，
+查看器也会拒绝对齐该文件。
 
 只有报告为 `passed=true` 且 `clock_domain=unix_epoch`，才允许显式启用对齐：
 
@@ -352,8 +476,12 @@ python3.10 viewer/visualize.py ../Recordings/data_YYYYMMDD_N \
 ```
 
 对齐后 Quest 时间换算到手套首帧 Unix 时间轴。游标取目标时刻之前最近的 Quest 样本，
-不插值；同一时间戳重复时当前读数取最后一条，轨迹仍保留全部有效点。默认
-`--quest-align none`，未通过报告时 `sdk_unix` 会直接报错，不会静默对齐。
+不插值；同一时间戳重复时当前读数取最后一条，轨迹仍保留全部有效点。
+
+**默认是 `--quest-align auto`**：有 `quest/host_unix_ns` 用 host（主机接收时刻，
+不需要报告），没有才回退 `unix`。`sdk_unix` 才要求报告且文件质量达标，未通过时直接
+报错，不会静默对齐；给了 `--quest-clock-report` 但模式不是 `sdk_unix` 时会提示报告
+被忽略。C8 仍然可以给「SDK 时钟域」留实证，但新采集对齐不再依赖它。
 
 #### 视频面板（只做浏览器版）
 
@@ -466,8 +594,9 @@ HTTP 服务、页面、JPEG 缓冲、MJPEG 连接全在子进程里。两处细�
 
 #### 实时相机关键帧
 
-`--view` 打开时，每路相机默认在窗口底部给一帧缩略图（`--no-view-video` 关掉，
-`--view-video-fps` 默认 5、`--view-video-width` 默认 360）：
+`--view` 打开时，每路相机都会在窗口底部给一帧缩略图（`--view-video-fps` 默认 5、
+`--view-video-width` 默认 360）。没有单独的开关：不看视图就没有缩略图，
+开了视图就一定有——省掉一个只影响显示的布尔参数。
 
 - 实现是给**录制那条 ffmpeg 加第二个输出**：`-map 0:v -vf fps=5,scale=360:-2 -c:v mjpeg
   -f image2pipe pipe:1`，主进程读 stdout、按 SOI/EOI 切出完整 JPEG，只保留最新一帧。
@@ -480,14 +609,11 @@ HTTP 服务、页面、JPEG 缓冲、MJPEG 连接全在子进程里。两处细�
 
 也可以写进配置文件，省得每次敲：
 
-```json
-{
-  "view": true,
-  "view_fps": 20.0,
-  "view_video": true,
-  "view_video_fps": 5.0,
-  "view_video_width": 360
-}
+```yaml
+view: true
+view_fps: 20
+view_video_fps: 5
+view_video_width: 360
 ```
 
 `view` 改成 `true` 后默认开窗口，临时不想看就加 `--no-view`。
@@ -530,7 +656,8 @@ view: false              # 采集时开实时窗口
 - 换一份：`python3.10 capture/collect_cap.py --config /path/to/other.yaml`。**旧的 `.json`
   也能直接用**——YAML 是 JSON 的超集，解析器不看扩展名。
 - 未知键、非法选项值、布尔写成 `"yes"` 都会直接报错退出（退出码 2），不静默忽略。
-- 改完想确认最终生效值：`--help` 里显示的 `(default: ...)` 就是配置文件改写后的默认值。
+- `--help` 显示的是**内置默认值**：argparse 在加载配置之前就打印并退出，配置文件
+  只在真正启动时生效。改完用一次 `--list-devices` 看首行「已加载配置：…（N 项）」确认文件被读。
 
 ### 6.2 参数表
 
@@ -546,35 +673,37 @@ view: false              # 采集时开实时窗口
 | `--pose-source` | `controller` | `controller` / `hand` / `head`，只影响 `pose_6d` |
 | `--pose-side` | `auto` | `auto` 跟随 `--cap-side`；`left` / `right` 可显式覆盖 |
 | `--quest-rate` | `120` | Quest 轮询频率 |
-| `--quest-start-timeout` | `120` | 等待有效 Quest pose 的超时 |
-| `--quest-ready-samples` | `3` | 启动采集前要求的连续有效 pose 次数 |
+| `--quest-ready-samples` | `10` | 判就绪所需的连续有效选定位姿样本数；位姿静止不影响就绪 |
+| `--no-wait` | 关 | 就绪后不等待按键，立即开始；非 TTY/自动化用 |
 | `--camera-mode` | `both` | `both` / `cam0` / `cam1` / `none` |
 | `--no-cameras` | 关 | 等价 `--camera-mode none` |
 | `--camera-0` / `--camera-1` | `auto` | 指定 `/dev/videoN`；auto 按 sysfs 设备路径排序 |
 | `--camera-width` / `--camera-height` | `1280` / `720` | 请求分辨率 |
 | `--camera-fps` | `30` | 请求帧率 |
-| `--camera-start-timeout` | `15` | 等待相机出帧超时 |
-| `--camera-ready-samples` | `3` | 启动前每路要求的连续新帧数 |
+| `--camera-start-timeout` | `15` | 启动闸门等每路首帧的上限；运行期继续作为停滞宽限（宽限后 4 s 无新帧即中止） |
 | `--video-codec` | `copy` | `copy`（MJPEG 直通）/`h264`/`hevc`/`mjpeg` |
+| `--ffmpeg` | `auto` | ffmpeg 路径；`auto` = 先 `$FFMPEG` 再 `PATH`，需 5.0+（带 `-fps_mode`） |
 | `--duration` | `0` | 采集秒数，0 表示到 Ctrl+C |
 | `--output-dir` | — | 默认 `<Paxini-Cap>/Recordings/data_<日期>_<序号>` |
 | `--omit-distribution` | 关 | 不写 444 点分布力 |
 | `--view` / `--no-view` | `false` | 采集时开实时视图；配置文件可设 `view: true` |
 | `--view-mode` | `auto` | `auto` = 有显示会话用 `tk`、没有则用 `html`；`html` = 本地页面 `http://127.0.0.1:8765/`（fork 子进程，端口由子进程绑定后回报）；`tk` = matplotlib 独立子进程窗口 |
 | `--view-fps` | `20` | 实时窗口刷新率（`tk` 模式） |
-| `--view-video` / `--no-view-video` | `true` | 实时窗口底部显示相机关键帧（5 fps 抽帧，走录制 ffmpeg 的第二路输出） |
-| `--view-video-fps` | `5` | 实时预览的抽帧帧率 |
-| `--view-video-width` | `360` | 实时预览宽度，高度按比例 |
-| `--no-quest` | 关 | 不采 Quest，跳过 PC Service/ADB 与 pose 等待 |
+| `--view-video-fps` | `5` | 相机缩略图的抽帧帧率（`--view` 打开时生效） |
+| `--view-video-width` | `360` | 相机缩略图宽度，高度按比例 |
+| `--no-quest` | 关 | 不采 Quest，跳过 PC Service/ADB；启动闸门只等手套与相机首帧，不再等 Quest |
 | `--skip-adb` | 关 | 不装/不启动 Quest APK |
 | `--allow-usb-only` | 关 | 兼容旧参数；有 USB ADB 时本来就保留 USB |
 | `--apk` / `--package` / `--adb` / `--serial` / `--quest-ip` / `--adb-port` | — | Quest 连接参数 |
-| `--start-pc-service` / `--pc-service-script` / `--no-pc-service-check` | — | PC Service 管理 |
+| `--quest-wireless` | 关 | 优先无线 ADB：mDNS 发现 + 需要时提示配对码，失败回退 USB |
+| `--start-pc-service` / `--pc-service-script` / `--no-pc-service-check` | — | PC Service 管理；启动时用 `bash` 调厂商脚本（脚本无 shebang） |
 | `--config` | `cap_config.yaml` | 配置文件路径（YAML；旧的 JSON 也能解析） |
 
-ffmpeg/ffprobe 从 `PATH` 找，也认环境变量 `FFMPEG`。只是要 5.0 以上——apt 的
-22.04 版是 4.4.2，没有 `-fps_mode`，相机那一路会在启动时就失败。装法见
-[`../README.md` §1.1](../README.md)。
+ffmpeg 按 `--ffmpeg` → `$FFMPEG` → `PATH` 的顺序找（`visualize.py` 和
+`measure_camera_latency.py` 也认这个参数；它们默认 `None`，`collect_cap.py` 默认 `auto`，
+最终都回落到 `$FFMPEG`/`PATH`）；ffprobe 优先取 ffmpeg 同目录的兄弟文件，没有再查 `PATH`。
+只是要 5.0 以上——apt 的 22.04 版是 4.4.2，没有 `-fps_mode`，相机那一路会在启动时就失败。
+装法见 [`../README.md` §1.1](../README.md)。
 
 ### 6.3 相机：只有 V4L2
 
@@ -644,6 +773,11 @@ ls -l /dev/serial/by-id/ /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
 | `检测到多个串口` | 有别的 CDC 设备；用 `--hand-port` 指定 |
 | 相机节点为 0 | 内核没识别到 UVC；`v4l2-ctl --list-devices` 与 `dmesg | tail` 对照 |
 | `等待 PXCap camX 摄像头画面超时` | 分辨率/帧率不被支持，先降到 640x480 / 15 fps |
+| 启动后一直停在 `[等待就绪]` | 看状态行：Quest 连续有效计数不涨 → 头显没戴/APK 没开 Tracking；计数在涨但位姿长期不变是正常的（就绪不因静止撤回，1 s 只 warn）；只有 `valid_samples` 不涨、poller 卡住或手套 0 帧才要查；相机没起 → 等 Quest/手套就绪后才会 `start()`。不想等 Quest 就加 `--no-quest` |
+| 「准备完毕」后按键没反应 | 终端焦点不在程序窗口；或者 stdin 不是终端（nohup/管道），确认启动时没有直接报错；自动化用 `--no-wait` |
+| 视频开头有一段按键前的画面 | 预期：相机先起并等首帧，按键才开始写 `data.h5`。`manifest.cameras.*.pre_roll_s` 记长度，下游 Align 会按公共窗口丢掉 |
+| Quest 曲线末尾变成一条水平线 | 右手柄静止或休眠；静止是合法数据，`SelectedPoseWatch` 只 warn、不中止。若确实是休眠，看 `manifest.quest.selected_pose.stale_warnings` |
+| Quest 和相机整体差约 2 s | 新采集用 `--quest-align host`/`auto`（主机接收时刻）就不会有这个问题；老文件没有 host 列，才需要跑 C8 探针并走 `--quest-align sdk_unix`，见 `DOC/时间戳说明.md` |
 | `时间戳不是墙钟时间` | ffmpeg 太老或命令被改；确认 `-use_wallclock_as_timestamps 1` |
 | 一直"尚未收到 PXCap 连续采集帧" | 串口占用、回调异常；看 manifest 的 `snapshot_errors` |
 | 相机 `actual_fps` 明显低于 30 | USB 带宽不够（两路 720p30 挂在同一个 Hub 上很常见）；换端口或降分辨率 |
@@ -689,9 +823,9 @@ ls -l /dev/serial/by-id/ /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
 | 项 | 结果 |
 |---|---|
 | `py_compile` / `pyflakes` | 全过，0 告警 |
-| `selftest.py` | **全过**（项数以运行输出为准）（在原有覆盖之外增加 C8 时钟探针、sdk_unix 报告与当前文件质量门控、Quest 独立时间轴/sequence 降级和失败工件） |
+| `selftest.py` | 当前 **208 项全过**（含无线 ADB、USB 回退、Quest 有效性、三源运行期检查、启动闸门/位姿冻结；装好 ffmpeg/ffprobe 的机器上不跳过相机组） |
 | `--list-devices` | 正常输出串口 / V4L2 节点 / ffmpeg |
-| 无设备时报错 | 退出码 **2**，保留 `startup_failure.json`，不创建 `data.h5` |
+| 无设备时报错 | 退出码 **2**，诊断写输出目录父级的 `_startup_failures/<时间戳>_<原因>/`（默认 `Recordings/`），不创建 `data_*` 目录 / `data.h5` |
 | 相机延迟测量 | **两路都尚未实测**；任何旧路径的数都已经作废，不能沿用 |
 | 假 SDK 驱动真实主循环（python3.10，5 秒） | 602 行、**120.0 Hz**、`verify` 为空、`alignment: none` |
 | 回调耗时（60 秒合成帧） | 均值 0.21 ms、最大 0.62 ms |
@@ -705,14 +839,22 @@ ls -l /dev/serial/by-id/ /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
 
 ### 10.2 未执行
 
-- **Quest 跨源时间域**：XRoboToolKit 真机采集已跑通，但 C8「`sdk_timestamp_ns`
-  属于哪个时钟」仍未确认，因此 Quest 与手套/相机的绝对时间对齐仍不能成立。
+- **启动闸门（待机 + 按键）真机未验证**：代码与 selftest 全过，但还没在真机上按过键。
+  下一台真机要验：`[准备完毕]` 出现时 Quest/手套/相机都真的在出数、按键后 `quest/`
+  第一行在按键之后（`manifest.session.started_at` / `quest.first_sequence`）、相机
+  `pre_roll_s` 与 mkv 开头一致、手柄静止 1 s 只 warn 不中止、静止 5 s 后仍然继续录。
+- **Quest 跨源时间域**：XRoboToolKit 真机采集已跑通，`sdk_timestamp_ns` **约定**为主机
+  墙钟。新采集（format 5）另带 `quest/host_unix_ns` 主机接收时刻，下游默认
+  `--quest-align auto` 用它对齐，summary 标 `alignment=host`、`clock_domain_verified=false`（C8 的 SDK 时钟域仍未验证）；老文件没有
+  host 列才回退 `unix`（false）。C8 探针没跑只影响「SDK 四列的时钟域」实证，不再阻断
+  新采集对齐；要验证就走上面的 C8 探针再显式 `--quest-align sdk_unix`。
 - **相机标定不做**（不是"没验证"，也不是"待实现"）：2026-11-17 决定划出范围，下游扩散
   模型只吃图像、不算位姿，四组量（内参/双相机外参/手套→相机/Quest→相机）都没有使用场景，
   见 [`../DOC/待验证清单.md`](../DOC/待验证清单.md) E8。代价是指尖三维位置、深度、
   跨源空间对齐都不成立，汇报里不许写。
-- **相机延迟 Δ 尚未实测**：`measure_camera_latency.py` 只过了编译、`--list` 与合成
-  视频验证（设定 42.7 ms 还原 42.7 ms）。旧采集路径的数值已作废，不能拿来用。
+- **相机延迟 Δ 已实测**（2026-11-21，原生 V4L2，见 `latency/records/`）：cam0 84.7 ms、
+  cam1 87.6 ms，均 `ok: true`。下游取 cam0 那条给两路共用。改分辨率、帧率、codec、
+  USB 口或换机器之后必须重测。
 - **手套零点标定的写操作没有真机记录**：`hand_calib.py` 写完但只在离线下验证（`selftest`
   7 项）。真机只跑过只读的 `info`（2026-11-16 21:02，SN `DCG04R48500093`）：4 路编码器
   0.011 / 0.253 / 0.137 / 0.352°，10 路合力最大 0.2 N，故障 0 项——**零点本身是准的**。

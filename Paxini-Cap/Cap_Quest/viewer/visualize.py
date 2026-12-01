@@ -48,7 +48,8 @@ try:
 except ImportError as exc:  # pragma: no cover - dependency guard
     print(
         f"[错误] 缺少依赖：{exc}。请运行 "
-        "python3.10 -m pip install --user numpy h5py",
+        "请在 Paxini-Cap/.venv 里 "
+        "pip install --ignore-installed -r requirements.txt（见 QUICKSTART 第 1 步）",
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -82,7 +83,9 @@ except ImportError:
 
     DIST_LAYOUT_SOURCE = "schematic"
 from quest_view import (
+    QUEST_ALIGNMENT_ACTIVE,
     QUEST_ALIGNMENT_CHOICES,
+    QUEST_ALIGNMENT_HOST,
     QUEST_ALIGNMENT_NOTE,
     QUEST_ALIGNMENT_SDK_UNIX,
     load_clock_report,
@@ -557,10 +560,14 @@ def collect_payload(
                 alignment=quest_alignment,
                 cap_unix_ns=cap_unix_first_ns,
                 clock_report=quest_clock_report,
+                poll_rate_hz=float(
+                    ((manifest.get("quest") or {}).get("poll_rate_hz"))
+                    or 120.0
+                ),
             )
             if (
                 quest_payload is not None
-                and quest_payload["alignment"] != QUEST_ALIGNMENT_SDK_UNIX
+                and quest_payload["alignment"] not in QUEST_ALIGNMENT_ACTIVE
             ):
                 warnings.append(QUEST_ALIGNMENT_NOTE)
         quest_rows = int(manifest.get("quest_rows") or 0)
@@ -837,8 +844,10 @@ def run_window(payload: dict[str, Any], root: Path,
                               color="#8792a6", transform=ax_text.transAxes)
     quest = payload.get("quest")
     quest_aligned = (
-        bool(quest) and quest.get("alignment") == QUEST_ALIGNMENT_SDK_UNIX
+        bool(quest) and quest.get("alignment") in QUEST_ALIGNMENT_ACTIVE
     )
+    quest_host = bool(quest) and quest.get("alignment") == QUEST_ALIGNMENT_HOST
+    quest_verified = bool(quest) and quest.get("alignment") == QUEST_ALIGNMENT_SDK_UNIX
     quest_valid_times: np.ndarray | None = None
     quest_valid_rows: np.ndarray | None = None
     if quest_aligned and quest:
@@ -859,7 +868,11 @@ def run_window(payload: dict[str, Any], root: Path,
         max(0.015, total_y - 0.125),
         (
             (
-                "Quest：已按 C8 验证的 Unix 时钟对齐"
+                "Quest：已按主机接收时刻对齐（无需 C8）"
+                if quest_host
+                else "Quest：已按 C8 验证的 Unix 时钟对齐"
+                if quest_verified
+                else "Quest：已按 Unix 墙钟对齐（未经 C8 验证）"
                 if quest_aligned
                 else "Quest：独立 SDK 时间轴，未做跨源时间对齐"
             )
@@ -961,10 +974,14 @@ def run_window(payload: dict[str, Any], root: Path,
             else:
                 pose_text = "xyz —"
             tracked = quest["tracked"][qi] if qi < len(quest["tracked"]) else False
+            alignment_text = {
+                "host": "主机接收对齐",
+                "sdk_unix": "Unix 对齐 (C8)",
+                "unix": "Unix 对齐（未验证）",
+            }.get(quest.get("alignment"), "未跨源对齐")
             quest_text.set_text(
                 f"Quest {qi + 1}/{qn} · {time_text} · {pose_text} · "
-                f"{'tracked' if tracked else 'untracked'} · "
-                f"{'Unix 对齐' if quest_aligned else '未跨源对齐'}"
+                f"{'tracked' if tracked else 'untracked'} · {alignment_text}"
             )
         ax_text.set_title(
             f"当前帧 {frames[index]}   ·   {x - t[0]:.2f} s",
@@ -2159,7 +2176,7 @@ function finite(v) { return v !== null && v !== undefined && Number.isFinite(v);
 
 function questIndex() {
   if (!QN) return 0;
-  if (QUEST.alignment === 'sdk_unix') {
+  if (QUEST.time_based) {
     const target = CAP.t[state.i] - T0;
     if (!QUEST.validRows) {
       QUEST.validRows = [];
@@ -2358,13 +2375,13 @@ function drawQuest3DOverlay() {
 }
 
 function questChartX(index) {
-  if (QUEST.alignment === 'sdk_unix') return QUEST.time[index];
+  if (QUEST.time_based) return QUEST.time[index];
   if (QN <= 1) return 0;
   return index / (QN - 1);
 }
 
 function questXBounds() {
-  if (QUEST.alignment === 'sdk_unix') return [0, Math.max(T1 - T0, 1e-6)];
+  if (QUEST.time_based) return [0, Math.max(T1 - T0, 1e-6)];
   return [0, 1];
 }
 
@@ -2417,7 +2434,7 @@ function drawQuestSeriesChart(key, plotId, block, columns, colors) {
     const value = xLo + (xHi - xLo) * k / 4;
     const x = Math.round(xOf(value)) + 0.5;
     ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
-    const shown = QUEST.alignment === 'sdk_unix'
+    const shown = QUEST.time_based
       ? fmtTime(value)
       : Math.round(value * 100) + '%';
     ctx.fillText(shown, x, h - 6);
@@ -2542,12 +2559,16 @@ function buildQuest() {
     return;
   }
   card.style.display = 'flex';
-  const aligned = QUEST.alignment === 'sdk_unix';
+  const aligned = QUEST.alignment !== 'none';
+  const verified = QUEST.alignment === 'sdk_unix';
   const sideLabel = QUEST.pose_side === 'right' ? '右手柄' : '左手柄';
   el('questMeta').textContent =
     QUEST.rows + ' 行 · ' + QUEST.shown + ' 点 · ' +
-    (aligned ? 'Unix 对齐' : QUEST.time_source === 'sdk_timestamp_ns'
-      ? '归一化进度' : '轮询序号');
+    (aligned
+      ? (QUEST.alignment === 'host'
+          ? '主机接收对齐'
+          : verified ? 'Unix 对齐 (C8)' : 'Unix 对齐（未验证）')
+      : QUEST.time_source === 'sdk_timestamp_ns' ? '归一化进度' : '轮询序号');
   el('questAlignNote').classList.toggle('aligned', aligned);
   el('questAlignNote').textContent = QUEST.alignment_note;
   el('questPosTitle').textContent = sideLabel + '位置 XYZ · m';
@@ -2733,7 +2754,12 @@ function buildHeader() {
     ['Quest 行', META.quest_rows || 0],
     [
       'Quest 对齐',
-      QUEST ? (QUEST.alignment === 'sdk_unix' ? 'Unix' : '未做') : '无',
+      QUEST
+        ? (QUEST.alignment === 'sdk_unix'
+            ? 'Unix (C8)'
+            : QUEST.alignment === 'host' ? '主机接收'
+            : QUEST.alignment === 'unix' ? 'Unix (未验证)' : '未做')
+        : '无',
     ],
     ['时钟', META.clock],
     ['格式', 'v' + (META.format_version ?? '?')],
@@ -2921,9 +2947,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quest-align",
         choices=QUEST_ALIGNMENT_CHOICES,
-        default="none",
+        default="auto",
         help=(
-            "none=Quest 独立时间轴；sdk_unix=仅在 C8 报告通过时对齐到手套 Unix 轴"
+            "auto=有 quest/host_unix_ns 用主机接收时刻（新采集，默认），"
+            "没有则回退 unix；host=强制主机接收时刻；"
+            "unix=SDK 戳当主机墙钟；sdk_unix=先经 C8 报告换算；"
+            "none=独立时间轴"
         ),
     )
     parser.add_argument(
@@ -2978,9 +3007,21 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print(f"[错误] 目录不存在：{root}", file=sys.stderr)
         return 2
-    if args.no_quest and args.quest_align == QUEST_ALIGNMENT_SDK_UNIX:
-        print("[错误] --no-quest 与 --quest-align sdk_unix 不能同时使用", file=sys.stderr)
+    if args.no_quest and args.quest_align in QUEST_ALIGNMENT_ACTIVE:
+        print(
+            "[错误] --no-quest 与 --quest-align unix/host/sdk_unix 不能同时使用",
+            file=sys.stderr,
+        )
         return 2
+    if (
+        args.quest_clock_report is not None
+        and args.quest_align != QUEST_ALIGNMENT_SDK_UNIX
+    ):
+        print(
+            "[警告] 给了 --quest-clock-report 但 --quest-align 不是 sdk_unix，"
+            "报告不会被使用",
+            file=sys.stderr,
+        )
     clock_report = None
     if args.quest_align == QUEST_ALIGNMENT_SDK_UNIX:
         if args.quest_clock_report is None:

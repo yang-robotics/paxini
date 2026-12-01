@@ -121,6 +121,7 @@ def add_quest(
     start_s: float = 0.0,
     seconds: float = 4.5,
     gap_s: tuple[float, float] | None = None,
+    with_host: bool = False,
 ) -> None:
     rows = int(seconds * rate)
     dt = int(1e9 / rate)
@@ -141,6 +142,16 @@ def add_quest(
     with h5py.File(rec / "data.h5", "r+") as f:
         quest = f.create_group("quest")
         quest.create_dataset("sdk_timestamp_ns", data=sdk)
+        if with_host:
+            # New captures: PC receive time, ~2 s ahead of the headset clock in
+            # this fixture (the real offset changes per session).
+            quest.create_dataset(
+                "host_unix_ns", data=sdk + 2_000_000_000
+            )
+            quest.create_dataset(
+                "host_monotonic_ns",
+                data=sdk - t0_ns + 6_000_000_000,
+            )
         quest.create_dataset("body_timestamp_ns", data=np.full(rows, -1, dtype=np.int64))
         quest.create_dataset("motion_timestamp_ns", data=np.full(rows, -1, dtype=np.int64))
         quest.create_dataset(
@@ -194,6 +205,7 @@ def make_clock_report(
             "min_duration_fraction": 0.95,
             "max_backwards_steps": 0,
             "max_same_timestamp_run": 10,
+            "max_same_timestamp_run_s": 1.0,
             "max_residual_median_ms": 10.0,
             "max_residual_p99_ms": 30.0,
             "max_slope_error_ppm": 100.0,
@@ -220,8 +232,8 @@ def make_clock_report(
 
 
 def run(rec: Path, **kwargs) -> dict:
-    defaults = dict(reference=None, timebase="auto", delay_ms=0.0, omit_distribution=False,
-                    interpolate_distribution=True, keep_outside=False)
+    defaults = dict(reference=None, delay_ms=0.0, omit_distribution=False,
+                    interpolate_distribution=True)
     defaults.update(kwargs)
     return ac.align_recording(rec, **defaults)
 
@@ -253,14 +265,6 @@ def test_outside_dropped(tmp: Path) -> None:
     dropped = int(result["dropped_outside"])
     check("覆盖范围外的相机帧被丢弃且计数正确",
           dropped > 0 and kept + dropped == total, f"保留 {kept} / 丢弃 {dropped} / 合计 {total}")
-
-
-def test_keep_outside(tmp: Path) -> None:
-    rec = make_recording(tmp)
-    result = run(rec, keep_outside=True)
-    check("--keep-outside 保留全部相机帧",
-          int(result["aligned_rows"]) == int(result["camera_rows"]),
-          f"{result['aligned_rows']} 行")
 
 
 def _window_counts(result: dict) -> int:
@@ -396,15 +400,22 @@ def test_omit_distribution(tmp: Path) -> None:
           ac.DISTRIBUTION_STATE not in result["state"], result["distribution"])
 
 
-def test_timebase_fallback(tmp: Path) -> None:
-    rec = make_recording(tmp)
+def test_timebase_selection(tmp: Path) -> None:
+    """时间基自动判定，没有 CLI 开关。
+
+    真实采集里相机永远没有 timestamp_monotonic_ns（V4L2 路径只记墙钟），所以
+    正常输入必须落到 unix。第一条用合成数据造出「三路都有单调钟」的理想文件，
+    只为固定住那个分支的行为，不代表真机会走到。
+    """
+    rec = make_recording(tmp, with_mono=False)
     with h5py.File(rec / "data.h5") as f:
-        tb = ac.choose_timebase(f, "auto")
-    rec2 = make_recording(tmp / "second", with_mono=False)
-    with h5py.File(rec2 / "data.h5") as f:
-        tb2 = ac.choose_timebase(f, "auto")
-    check("timebase auto：有单调钟选 mono，没有退回 unix", tb == "mono" and tb2 == "unix",
-          f"{tb} / {tb2}")
+        tb = ac.choose_timebase(f)
+    check("相机无单调钟列 → unix（真机口径）", tb == "unix", tb)
+
+    ideal = make_recording(tmp / "ideal", with_mono=True)
+    with h5py.File(ideal / "data.h5") as f:
+        tb2 = ac.choose_timebase(f)
+    check("三路都有单调钟 → mono（真机不会出现）", tb2 == "mono", tb2)
 
 
 def test_multi_camera_views(tmp: Path) -> None:
@@ -412,9 +423,12 @@ def test_multi_camera_views(tmp: Path) -> None:
     result = run(rec)
     views = result["views"]
     ok = set(views) == {"right_cam0", "right_cam1"}
-    dt = np.abs(views["right_cam1"]["dt_ms"]) if ok else np.array([999.0])
-    check("两路相机各自给出最近帧号（cam1 误差 ≤ 半帧）",
-          ok and float(dt.max()) <= 16.7 + 0.1, f"cam1 最大偏差 {float(dt.max()):.2f} ms")
+    dt = np.asarray(views["right_cam1"]["dt_ms"], dtype=np.float64) if ok else np.array([999.0])
+    # 因果取帧：dt_ms 是「该帧时刻 − 主轴时刻」，所以必须 <= 0（不晚于目标），
+    # 且滞后不超过一个帧间隔。
+    check("cam1 取每行之前最近的一帧（0 >= dt_ms >= -一帧）",
+          ok and float(dt.max()) <= 1e-3 and float(dt.min()) >= -33.4,
+          f"dt_ms 范围 {float(dt.min()):.2f} ~ {float(dt.max()):.2f}")
 
 
 def test_quest_causal_pairing(tmp: Path) -> None:
@@ -472,6 +486,7 @@ def test_quest_duplicate_tie_break(tmp: Path) -> None:
         paired = ac.align_quest_to_targets(
             f,
             np.asarray([target], dtype=np.int64),
+            ac.QUEST_ALIGNMENT_SDK_UNIX,
             report,
             digest,
             25.0,
@@ -480,6 +495,112 @@ def test_quest_duplicate_tie_break(tmp: Path) -> None:
         "同一时间戳重复时，因果配对取源文件中最后一行",
         int(paired["index"][0]) == 5 and bool(paired["valid"][0]),
         f"选中行 {int(paired['index'][0])}",
+    )
+
+
+def test_quest_unix_mode_takes_previous_row(tmp: Path) -> None:
+    """unix 模式：不要 C8 报告，整行取前驱，逐行记录滞后。"""
+    # 不带单调钟列，时间基才会选 unix —— 于是 timestamp_ns 本身就是 Unix，
+    # 可以直接和合成 Quest 的 sdk 时间戳逐行比。
+    rec = make_recording(tmp, with_mono=False)
+    add_quest(rec)
+    result = run(rec, quest_alignment=ac.QUEST_ALIGNMENT_UNIX)
+    quest = result["quest"]
+    out = ac.write_aligned(result, tmp / "unix_out")
+    with h5py.File(out) as f:
+        ts = f["timestamp_ns"][:].astype(np.int64)
+        pose = f["quest/data/pose_6d"][:]
+        sdk_rows = f["quest/data/sdk_timestamp_ns"][:].astype(np.int64)
+        sequence = f["quest/data/sequence"][:]
+        age = f["quest/age_ms"][:]
+        valid = f["quest/valid"][:]
+    # 整行复制：pose.x 必须精确等于「这一行自己那条 sdk」换算出来的值，
+    # 只要有一点插值就不可能逐位相等。合成数据里 pose.x = (sdk - t0)/1e9。
+    expected_from_row = (sdk_rows - 1_700_000_000_000_000_000) / 1e9
+    check(
+        "unix 模式免 C8 报告，Quest 整行取前驱",
+        quest["mode"] == ac.QUEST_ALIGNMENT_UNIX
+        and quest["paired_fraction"] > 0.9
+        and float(np.abs(pose[:, 0] - expected_from_row).max()) < 1e-12,
+        f"mode={quest['mode']} 有效={quest['paired_fraction']:.3f} "
+        f"偏差={float(np.abs(pose[:, 0] - expected_from_row).max()):.2e}",
+    )
+    # 前驱的代价是滞后，但必须被限制在一个采样间隔内并如实记录。
+    check(
+        "滞后 age_ms ∈ [0, 一个采样间隔]，且与时间轴一致",
+        float(np.nanmax(age[valid])) <= 8.34 + 1e-6
+        and float(np.nanmin(age[valid])) >= 0.0
+        and int(sequence.size) == int(ts.size),
+        f"age 范围 {float(np.nanmin(age[valid])):.2f}~"
+        f"{float(np.nanmax(age[valid])):.2f} ms",
+    )
+
+
+def test_quest_unix_mode_ignores_source_coverage(tmp: Path) -> None:
+    """unix 模式不看源文件覆盖率：坏行自动落 valid=false，不打扰也不作废。"""
+    rec = make_recording(tmp)
+    add_quest(rec, start_s=0.025)
+    with h5py.File(rec / "data.h5", "r+") as f:
+        sdk = f["quest/sdk_timestamp_ns"][:].astype(np.int64)
+        # 中间挖掉 0.4 s：那一段的相机行左邻必然超龄（> 25 ms），落 valid=false。
+        # 只挖尾部没用——相机行结束得比 Quest 早，尾部缺失不会被任何行看到。
+        hole = sdk.size // 3
+        sdk[hole: hole + int(0.4 * 120)] = 0
+        f["quest/sdk_timestamp_ns"][:] = sdk
+    try:
+        result = run(rec, quest_alignment=ac.QUEST_ALIGNMENT_UNIX)
+    except ac.AlignError as exc:  # pragma: no cover - 回归保护
+        check("unix 模式不因源覆盖率报警", False, str(exc)[:60])
+        return
+    quest = result["quest"]
+    check(
+        "unix 模式不因源覆盖率报警，坏行只体现为 valid=false",
+        not any("比例" in item for item in quest["quality_warnings"])
+        and quest["paired_rows"] < result["aligned_rows"],
+        f"警告={quest['quality_warnings']} 配对={quest['paired_rows']}/{result['aligned_rows']}",
+    )
+
+
+def test_quest_pose_nan_not_used(tmp: Path) -> None:
+    """时间戳有效但姿态是 NaN 的行不能当候选。
+
+    PC Service 掉线后 getter 返回默认值，时间戳可能还在走而 pose 已经全 NaN。
+    这种行如果进了候选集，产物会长成「valid 全 true、pose 全 NaN」，训练侧无从分辨。
+    """
+    rec = make_recording(tmp, with_mono=False)
+    add_quest(rec)
+    with h5py.File(rec / "data.h5", "r+") as f:
+        f["quest/pose_6d"][:] = np.nan
+    try:
+        run(rec, quest_alignment=ac.QUEST_ALIGNMENT_UNIX)
+    except ac.AlignError as exc:
+        check(
+            "Quest 姿态全 NaN 时明确报错而不是产出全 NaN 的 valid 行",
+            "pose_6d" in str(exc) and "NaN" in str(exc),
+            str(exc)[:60],
+        )
+    else:
+        check(
+            "Quest 姿态全 NaN 时明确报错而不是产出全 NaN 的 valid 行",
+            False,
+            "没有抛错",
+        )
+
+    partial = make_recording(tmp / "partial", with_mono=False)
+    add_quest(partial)
+    with h5py.File(partial / "data.h5", "r+") as f:
+        pose = f["quest/pose_6d"][:]
+        start = pose.shape[0] // 3
+        pose[start: start + 60] = np.nan           # 0.5 s 的姿态缺失
+        f["quest/pose_6d"][:] = pose
+    result = run(partial, quest_alignment=ac.QUEST_ALIGNMENT_UNIX)
+    quest = result["quest"]
+    check(
+        "中间姿态缺失的行被剔除并落成 valid=false",
+        quest["pose_excluded_rows"] == 60
+        and int(np.count_nonzero(~quest["valid"])) > 0,
+        f"剔除 {quest['pose_excluded_rows']} 行，"
+        f"valid=false {int(np.count_nonzero(~quest['valid']))} 行",
     )
 
 
@@ -504,6 +625,42 @@ def test_quest_clock_model_inverse(tmp: Path) -> None:
         "Quest C8 时钟模型按斜率与截距反向换算",
         error_ns <= 1_000,
         f"最大误差 {error_ns} ns",
+    )
+
+
+def test_quest_host_mode(tmp: Path) -> None:
+    """New captures: align on host_unix_ns, no C8 report; auto picks host."""
+    rec = make_recording(tmp)
+    add_quest(rec, with_host=True)
+    result = run(rec, quest_alignment=ac.QUEST_ALIGNMENT_AUTO)
+    quest = result["quest"]
+    check(
+        "host/auto 有 host 列时选 host",
+        quest["mode"] == ac.QUEST_ALIGNMENT_HOST
+        and quest["paired_fraction"] > 0.9,
+        f"mode={quest['mode']} 有效={quest['paired_fraction']:.3f}",
+    )
+    out = ac.write_aligned(result, tmp / "host_out")
+    with h5py.File(out) as f:
+        host = f["quest/timestamp_host_unix_ns"][:].astype(np.int64)
+        sdk_rows = f["quest/data/sdk_timestamp_ns"][:].astype(np.int64)
+        valid = f["quest/valid"][:]
+        summary = json.loads(f.attrs["summary"])
+    check(
+        "host/主机时刻来自 host_unix_ns，不是 SDK 戳",
+        bool(np.any(valid))
+        and np.array_equal(
+            host[valid], (sdk_rows[valid] + 2_000_000_000)
+        )
+        and int(np.max(np.abs(host[valid] - sdk_rows[valid]))) > 1_000_000_000,
+        f"差值 {int(np.max(np.abs(host[valid] - sdk_rows[valid])))} ns",
+    )
+    check(
+        "host/summary 标 alignment=host、clock_domain_verified=false，不需要 C8",
+        summary["quest"]["alignment"] == ac.QUEST_ALIGNMENT_HOST
+        and summary["quest"]["clock_domain_verified"] is False
+        and summary["quest"]["clock_report_sha256"] is None,
+        str(summary["quest"]),
     )
 
 
@@ -582,7 +739,7 @@ def test_quest_file_quality_gate(tmp: Path) -> None:
     except ac.AlignError as exc:
         check(
             "当前文件时间戳质量不达 C8 门槛时硬失败",
-            "不满足 C8 对齐条件" in str(exc),
+            "不满足 Quest 对齐条件" in str(exc),
             str(exc)[:60],
         )
     else:
@@ -602,9 +759,9 @@ def test_quest_coverage_gate(tmp: Path) -> None:
         quest_report_sha256=digest,
     )
     problems = ac.gates(result)
-    fraction = float(result["quest"]["valid_fraction"])
+    fraction = float(result["quest"]["paired_fraction"])
     check(
-        "Quest 有效配对不足 95% 时进入 strict 失败判据",
+        "Quest 有效配对不足 95% 时进入质量判据",
         any("Quest 有效配对" in item for item in problems),
         f"有效 {fraction:.1%}",
     )
@@ -637,7 +794,6 @@ def test_quest_cli_roundtrip(tmp: Path) -> None:
             "sdk_unix",
             "--quest-clock-report",
             str(rec / "clock_report.json"),
-            "--strict",
         ]
     )
     path = out / "aligned_right_cam0.h5"
@@ -697,6 +853,53 @@ def test_gates_pass(tmp: Path) -> None:
     check("质量判据对合成数据全过", not problems, "；".join(problems) or "无问题")
 
 
+def test_clock_offset_column(tmp: Path) -> None:
+    """每行都要带手套的墙钟−单调钟偏移，跳变要能在这一列上看出来。"""
+    rec = make_recording(tmp)
+    result = run(rec)
+    offset = result.get("clock_offset_ns")
+    check(
+        "时钟偏移随行输出（常数偏移）",
+        offset is not None and int(np.unique(offset).size) == 1,
+        "None" if offset is None else f"{int(np.unique(offset).size)} 个不同值",
+    )
+
+    # 造一次 NTP 阶跃：墙钟整体前跳 2 s，单调钟不动。三列都有的合成文件会
+    # 让时间基选 mono，所以主时间轴不受影响，只有 offset 列能看见这次跳变。
+    stepped = make_recording(tmp / "stepped")
+    with h5py.File(stepped / "data.h5", "r+") as f:
+        unix = f["cap/timestamp_unix_ns"][:]
+        unix[100:] += 2_000_000_000
+        del f["cap/timestamp_unix_ns"]
+        f["cap"].create_dataset("timestamp_unix_ns", data=unix)
+    result = run(stepped)
+    summary = ac.aligned_summary(result)
+    check(
+        "跳变被记进 clock_offset_ms（spread ≈ 2000 ms）",
+        summary["clock_offset_ms"]["spread_ms"] > 1000.0
+        and summary["clock_offset_ms"]["steps_over_5ms"] >= 1,
+        str(summary["clock_offset_ms"]),
+    )
+
+
+def test_quality_gate_blocks_write(tmp: Path) -> None:
+
+    """质量判据不过时不写产物、退出码非 0。
+
+    这是删掉 --strict 之后的唯一口径：判据在写文件之前跑，不合格就没有文件，
+    不需要任何开关来表达「请认真检查」。
+    """
+    rec = make_recording(tmp, glove_seconds=0.5, cam_seconds=1.0, cam_offset_s=0.0)
+    out = tmp / "blocked"
+    code = ac.main([str(rec), "--output", str(out), "--delay-ms", "0"])
+    path = out / "aligned_right_cam0.h5"
+    check(
+        "质量判据不过时不写文件且退出码非 0",
+        code == 1 and not path.is_file(),
+        f"exit={code} 写成文件={path.is_file()}",
+    )
+
+
 def test_rejects_unsorted(tmp: Path) -> None:
     rec = make_recording(tmp)
     with h5py.File(rec / "data.h5", "r+") as f:
@@ -707,9 +910,91 @@ def test_rejects_unsorted(tmp: Path) -> None:
     try:
         run(rec)
     except ac.AlignError as exc:
-        check("相机时间戳乱序时报错而不是硬算", "严格递增" in str(exc), str(exc)[:40])
+        check(
+            "相机时间戳乱序时报错而不是硬算",
+            "严格递增" in str(exc) or "倒退" in str(exc),
+            str(exc)[:40],
+        )
     else:
         check("相机时间戳乱序时报错而不是硬算", False, "没有抛错")
+
+
+def test_camera_duplicate_deduped(tmp: Path) -> None:
+    """Consecutive equal camera timestamps: keep first, preserve frame_index."""
+    rec = make_recording(tmp)
+    with h5py.File(rec / "data.h5", "r+") as f:
+        series = f["cameras/right_cam0/timestamp_monotonic_ns"][:]
+        series[20] = series[19]
+        f["cameras/right_cam0/timestamp_monotonic_ns"][...] = series
+    result = run(rec)
+    check(
+        "相机重复时间戳/去重且记账",
+        result["camera_duplicates"]["right_cam0"] == 1,
+        str(result["camera_duplicates"]),
+    )
+    path = ac.write_aligned(result, tmp / "dup_out")
+    with h5py.File(path) as f:
+        idx = f["frame_index"][:].astype(np.int64)
+        summary = json.loads(f.attrs["summary"])
+    check(
+        "相机重复时间戳/frame_index 保留原始帧号",
+        20 not in idx and 21 in idx,
+        f"frame_index 前几项 {idx[:6].tolist()}",
+    )
+    check(
+        "相机重复时间戳/summary 记录丢弃数",
+        summary["camera_duplicates"]["right_cam0"] == 1
+        and summary["dropped_duplicate_frames"] == 1,
+        str({k: summary.get(k) for k in ("camera_duplicates", "dropped_duplicate_frames")}),
+    )
+
+
+def test_camera_duplicate_deduped_unix(tmp: Path) -> None:
+    """The production unix timebase: equal stamps dedupe, not hard-error."""
+    rec = make_recording(tmp, with_mono=False)
+    with h5py.File(rec / "data.h5", "r+") as f:
+        series = f["cameras/right_cam0/timestamp_unix_ns"][:]
+        series[20] = series[19]
+        f["cameras/right_cam0/timestamp_unix_ns"][...] = series
+    result = run(rec)
+    check(
+        "相机重复时间戳/unix 时间基也去重",
+        result["timebase"] == "unix"
+        and result["camera_duplicates"]["right_cam0"] == 1,
+        f"timebase={result['timebase']} dups={result['camera_duplicates']}",
+    )
+    path = ac.write_aligned(result, tmp / "unix_dup_out")
+    with h5py.File(path) as f:
+        idx = f["frame_index"][:].astype(np.int64)
+    check(
+        "相机重复时间戳/unix 帧号保留原始",
+        20 not in idx and 21 in idx,
+        f"frame_index 前几项 {idx[:6].tolist()}",
+    )
+
+
+def test_camera_duplicate_other_reference(tmp: Path) -> None:
+    """A duplicate in a non-reference camera must still map frame_index."""
+    rec = make_recording(tmp, with_cam1=True)
+    with h5py.File(rec / "data.h5", "r+") as f:
+        series = f["cameras/right_cam0/timestamp_monotonic_ns"][:]
+        series[20] = series[19]
+        f["cameras/right_cam0/timestamp_monotonic_ns"][...] = series
+    result = run(rec, reference="right_cam1")
+    check(
+        "相机重复时间戳/参考另一路时也能去重",
+        result["reference"] == "right_cam1"
+        and result["camera_duplicates"]["right_cam0"] == 1,
+        f"ref={result['reference']} dups={result['camera_duplicates']}",
+    )
+    path = ac.write_aligned(result, tmp / "other_ref_out")
+    with h5py.File(path) as f:
+        idx = f["cameras/right_cam0/frame_index"][:].astype(np.int64)
+    check(
+        "相机重复时间戳/非参考相机的 frame_index 用原始帧号",
+        20 not in idx and 21 in idx,
+        f"frame_index 前几项 {idx[:6].tolist()}",
+    )
 
 
 def test_write_flag_repair(tmp: Path) -> None:
@@ -764,15 +1049,22 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="align_selftest_"))
     try:
         tests = [
-            test_linear_exactness, test_delay_applied, test_outside_dropped, test_keep_outside,
+            test_linear_exactness, test_delay_applied, test_outside_dropped,
             test_window_second_camera_late, test_window_second_camera_early_end,
             test_window_camera_boundary_uses_delay, test_windows_in_summary,
             test_windows_no_overlap,
             test_nearest_integer, test_counts_nearest, test_omit_distribution,
-            test_timebase_fallback, test_multi_camera_views, test_write_and_reopen,
-            test_gates_pass, test_rejects_unsorted, test_write_flag_repair, test_lookup3_vector,
+            test_timebase_selection, test_multi_camera_views, test_write_and_reopen,
+            test_gates_pass, test_clock_offset_column, test_quality_gate_blocks_write, test_rejects_unsorted, test_write_flag_repair, test_lookup3_vector,
+            test_camera_duplicate_deduped,
+            test_camera_duplicate_deduped_unix,
+            test_camera_duplicate_other_reference,
             test_quest_causal_pairing, test_quest_duplicate_tie_break,
+            test_quest_unix_mode_takes_previous_row,
+            test_quest_unix_mode_ignores_source_coverage,
+            test_quest_pose_nan_not_used,
             test_quest_clock_model_inverse,
+            test_quest_host_mode,
             test_quest_missing_semantics, test_quest_full_group_written,
             test_quest_file_quality_gate, test_quest_coverage_gate,
             test_quest_requires_report, test_quest_cli_roundtrip,

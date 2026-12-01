@@ -14,10 +14,11 @@
 | 改配置加载/优先级 | `capture/collect_cap.py` | `load_config_file()`(:1727)、`apply_config()`(:1756) | `selftest` 的 "配置" 组 |
 | 改采集输出位置 | `capture/collect_cap.py` | `DEFAULT_OUTPUT_ROOT`(:91) | `--help` 看默认值，跑一次采集确认目录落在新位置；`Paxini-Align` 的批量默认路径是 `../Recordings`，挪了要一起说 |
 | 单只手套左右手选择 | `capture/collect_cap.py` | `HAND_SIDES`、`build_parser()`、`resolve_pose_side()`(:1622)、`main()` | `selftest` 的 "手别选择" 组 |
-| 启动失败诊断 | `capture/collect_cap.py` | `write_startup_failure()`(:1660)、`main()` 的 `finally` | `selftest` 的 "启动失败工件" 组 |
+| 启动失败诊断 | `capture/collect_cap.py` | `write_startup_failure()`(:2313)、`main()` 的 `finally` | `selftest` 的 "启动失败工件" 组 |
 | 采集主循环节拍 | `capture/collect_cap.py` | `pump_and_record()`(:2073) | 跑一次采集看 `manifest.row_mismatch` |
-| **三源起停与就绪检测** | `capture/collect_cap.py` | `QuestReadiness`(:1217)、`CaptureReadiness`(:1995)、`main()` 启动段 | 合成脚本验「相机起不来手套照常」；真机看 manifest 三路起止时刻不同 |
-| 相机就绪判定（非阻塞） | `capture/camera_ffmpeg.py` | `CameraReadiness`(:642)、`wait_for_cameras_ready()`(:716) | `selftest` 视频组；阻塞版只留给脚本 |
+| **启动闸门（待机 + 按键）** | `capture/collect_cap.py` | `StartGate`、`SelectedPoseWatch`、`read_start_key()`、`wait_for_camera_first_frames()`、`main()` 启动段 | `selftest` 的「启动闸门与位姿冻结」；真机看 `manifest.session` / `quest.standby_samples_discarded` |
+| **三源起停与运行期检查** | `capture/collect_cap.py` | `RuntimeMonitor`、`abort_recording()`、`main()` 启动段 | `selftest` 的「三源运行期检查」+「启动闸门与位姿冻结」；真机看 manifest `runtime.abort_reason` |
+| 相机出帧检查（0.5 Hz） | `capture/collect_cap.py` + `camera_ffmpeg.py` | `RuntimeMonitor._check_frames()`、`progress_signal()`(:487) | `selftest` 首帧宽限 / 停滞 / 未配置三组 |
 | 回调线程入队 | `capture/collect_cap.py` | `snapshot_cap_frame()`(:316) | 只做拷贝，别在这里写盘 |
 | 批量落盘策略 | `capture/collect_cap.py` | `Hdf5Recorder.write_cap()`(:702)、`flush_cap()`(:724) / `_flush_cap_locked()`、`FLUSH_ROWS`(:160) | flush 时机影响中途读文件的结果 |
 | 终止时落盘 | 同上 | `emergency_save()`(:999)、`emergency_save_and_exit()`(:207) | `selftest` 的"收尾/紧急落盘"三项 |
@@ -31,13 +32,17 @@
 - `flush_cap` 先把这一批的数组全部构造完再统一 `resize`：中途抛异常时数据集都停在旧行数，
   不会出现"前 4 个数据集多 100 行、后 3 个没有"的错位
 | 相机完整的 ffmpeg 命令 | `capture/camera_ffmpeg.py` | `FfmpegCamera.command()`(:344) | V4L2 下跑一次 `--list-devices` |
-| 相机启动就绪检测 | `capture/camera_ffmpeg.py` | `CameraReadiness.poll()`(:683)、`progress_signal()`(:489) | 兼容 `frame` / `out_time_us` / `total_size` |
+| 相机出帧进度 | `capture/camera_ffmpeg.py` | `progress_signal()`(:487) | 兼容 `frame` / `out_time_us` / `total_size` |
 | 每帧时间戳回填 | `capture/camera_ffmpeg.py` | `probe()`(:607) → `probe_frames()`(:178) | 采集后看 `cameras/*/timestamp_unix_ns` 是否单调 |
 | 设备枚举 | `capture/camera_ffmpeg.py` | `discover_video_nodes()`(:74) | `--list-devices` |
+| ffmpeg 路径解析 | `capture/collect_cap.py` + `camera_ffmpeg.py` | `resolve_ffmpeg()`、`find_ffmpeg()` | `--list-devices --ffmpeg <路径>` 看打印的版本 |
+| PC Service 启动 | `capture/quest3.py` | `pc_service_command()`、`maybe_start_pc_service()` | `selftest` 杂项；真机看 `RoboticsServiceProcess` 是否在跑 |
 | Quest 连接与样本 | `capture/quest3.py` | `XrtReader.collect_sample()` | `selftest` 的 "Quest 采集" 组 |
-| Quest C8 时钟探针 | `diagnostics/quest_clock_probe.py` | `run_probe()`(:286)、`evaluate_clock_samples()`(:130) | `selftest` 的 "C8 探针" 组；产物落 `clock_probe/` |
+| Quest 数据有效性 | `capture/collect_cap.py` | `quest_sample_is_valid()`、`SelectedPoseWatch`、`RuntimeMonitor._check_health()` | `selftest` 的三源运行期检查 + 启动闸门；看 `manifest.quest.valid_rows` / `manifest.quest.selected_pose` |
+| Quest 无线 ADB | `capture/quest3.py` | `parse_mdns_services()`、`pair_and_connect()`、`--pair/--wireless` | `selftest` 的 "无线 ADB" 组；真机 `quest3.py --pair` |
+| Quest C8 时钟探针 | `diagnostics/quest_clock_probe.py` | `run_probe()`、`evaluate_clock_samples()` | `selftest` 的 "C8 探针" 组；重复判据按持续时长（默认 1 s），产物落 `clock_probe/` |
 | 回放窗口 | `viewer/visualize.py` | `collect_payload()`(:380) → `run_window()`(:549) / `write_viewer()`(:966) | `--save-png` 出一张 |
-| Quest 回放 payload | `viewer/quest_view.py` | `load_quest_view()`(:161)、`load_clock_report()`(:115)、`take_evenly()`(:26) | `selftest` 的 "Quest 可视化"；默认独立轴，C8 通过才可 `sdk_unix` |
+| Quest 回放 payload | `viewer/quest_view.py` | `load_quest_view()`(:206)、`load_clock_report()`(:160)、`take_evenly()`(:71) | `selftest` 的 "Quest 可视化"；默认 auto（新采集 host，老文件 unix），`none` 才独立轴 |
 | 回放视频预览 | `viewer/visualize.py` | `build_preview()`(:302) | `selftest` 的 "视频" 组 |
 | 分布力空间散点图 | `viewer/visualize.py` + `viewer/sensor_layout_schematic.py` | `build_slot_force()` 的 `dist`、`drawDistribution()`；无本地 Studio 模型时用示意网格，切向箭头用 `dist.tangent` | `selftest` 的 "可视化分布力" / "示意布局" 组 |
 | 实时视图 | `viewer/live_view.py` | `HtmlLiveView`(:773) / `LiveView`(:920) | `--view` 起一次 |
@@ -54,11 +59,11 @@
 | 改插值方式 | 同上 | `lerp_rows()`(:376) / `nearest_rows()`(:405) | 合成线性信号零误差（selftest 第 1 项） |
 | 改延迟补偿 | 同上 | `resolve_delay()`(:316) | `--no-delay` 与默认值对照，差值应等于 Δ；**默认 0 = 未标定** |
 | 改输出字段 | 同上 | `write_aligned()`(:951) | `selftest` 的"输出可重开"项 + 同步 `Paxini-Align/README.md` 字段表 |
-| 改质量判据 | 同上 | `gates()`(:1118)、`report()`(:1054) | `--strict` 跑一次真采集 |
-| 改 Quest 对齐 | `Paxini-Align/align_capture.py` | `load_quest_clock_report()`(:88)、`align_quest_to_targets()`(:454)、`write_quest_alignment()`(:906) | `selftest.py` 的 Quest 因果选样、C8 硬门控、完整字段复制；同步 Align README |
+| 改质量判据 | 同上 | `gates()`(:1120)、`report()`(:1056) | 跑一次真采集；判据不过时不会产出文件，退出码 1 |
+| 改 Quest 对齐 | `Paxini-Align/align_capture.py` | `load_quest_clock_report()`(:88)、`align_quest_to_targets()`(:470)、`write_quest_alignment()`(:1007) | `selftest.py` 的默认对齐、整行取前驱、滞后范围、无数据跳过、选样 tie-break、C8 硬门控；同步 Align README |
 
 对齐层**只读** `data.h5`，绝不回写；改这里不会影响采集端，但改了输出布局要升
-`ALIGNED_FORMAT_VERSION`（当前 2，与采集端的 4 无关）。
+`ALIGNED_FORMAT_VERSION`（当前 2，与采集端的 5 无关）。
 
 ## 关键常量（写代码前先看这几个）
 
@@ -72,7 +77,7 @@
 | `HAND_SIDES` | `("left", "right")` | 单只手套手别；Quest 默认跟随 |
 | `FLUSH_ROWS` | `100` | 攒够 100 行才 resize+赋值，120 Hz 下约 0.83 s |
 | `SESSION_START_TOLERANCE_S` | `5.0` | 三源时间窗粗检阈值，只告警不纠正 |
-| `format_version` | `4` | 改 `cap/` 或 `quest/` 布局必须升 |
+| `format_version` | `5` | 改 `cap/` 或 `quest/` 布局必须升 |
 
 **最容易记错的一条**：444 是全部槽位加起来，`CAP_MAX_POINTS` 是单个槽位的上限 119。
 把 119 当成总点数会写越界；把 444 当成每槽位会分配 4 倍内存。

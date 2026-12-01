@@ -4,7 +4,7 @@
 Covers the parts that are easy to get silently wrong:
 
 1. callback frame parsing, including the "read by count, not by 119" rule;
-2. Quest sample collection in ``quest3`` (four SDK timestamps, no host clock);
+2. Quest sample collection in ``quest3`` (four SDK timestamps; QuestPoller adds two host receive timestamps);
 3. Quest row building, with the four timestamps and missing fields;
 4. HDF5 write/read with two independent row axes (glove N, Quest Q);
 5. the per-group row-consistency self check;
@@ -24,6 +24,7 @@ import base64
 
 import json
 import math
+import queue
 import shutil
 import sys
 import tempfile
@@ -51,27 +52,31 @@ from collect_cap import (
     CAP_SLOT_POINTS,
     CAP_SLOTS,
     STOP_EVENT,
-    CameraReadiness,
-    CaptureReadiness,
     Hdf5Recorder,
-    QuestReadiness,
+    RuntimeMonitor,
+    SelectedPoseWatch,
+    StartGate,
     TimedSample,
     TimedStream,
     apply_config,
     build_parser,
     load_config_file,
     pump_and_record,
+    quest_sample_is_valid,
     quest_sample_to_row,
+    resolve_ffmpeg,
     resolve_pose_side,
     snapshot_cap_frame,
     write_startup_failure,
 )
-from quest3 import XrtReader
+from quest3 import QuestAdb, XrtReader, parse_mdns_services, pc_service_command
 from quest_clock_probe import evaluate_clock_samples
 from quest_view import (
     QUEST_ALIGNED_NOTE,
+    QUEST_ALIGNED_VERIFIED_NOTE,
     QUEST_ALIGNMENT_NOTE,
     QUEST_ALIGNMENT_SDK_UNIX,
+    QUEST_ALIGNMENT_UNIX,
     load_clock_report,
     load_quest_view,
 )
@@ -176,6 +181,9 @@ def make_quest_sample(sequence: int, base_ns: int = 1_700_000_000_000_000_000) -
         "body_joints_timestamp_ns": [
             base_ns + sequence * 1_000_000 + 100 + index for index in range(24)
         ],
+        # What QuestPoller adds around the SDK getter bundle.
+        "host_unix_ns": base_ns + sequence * 1_000_000 + 1_000_000,
+        "host_monotonic_ns": 6_000_000_000 + sequence * 1_000_000,
         "tracked": True,
         "head": {
             "available": True,
@@ -325,9 +333,10 @@ def test_quest_row() -> None:
         str({k: v for k, v in row.items() if "timestamp" in k}),
     )
     check(
-        "Quest 行/不再记主机侧时间戳",
-        not any("host" in key for key in row),
-        str([key for key in row if "host" in key]),
+        "Quest 行/记主机接收时刻（对齐用，不是设备采样）",
+        row["quest/host_unix_ns"] == sample["host_unix_ns"]
+        and row["quest/host_monotonic_ns"] == sample["host_monotonic_ns"],
+        str({k: v for k, v in row.items() if "host" in k}),
     )
     check("Quest 行/序号", row["quest/sequence"] == 1)
     check(
@@ -478,6 +487,25 @@ def test_quest3_sample() -> None:
         == -1,
     )
 
+    class BrokenXrt(FakeXrt):
+        def get_time_stamp_ns(self) -> int:
+            raise RuntimeError("PC Service 没了")
+
+    broken = object.__new__(XrtReader)
+    broken.xrt = BrokenXrt()
+    broken.errors = {}
+    sample = broken.collect_sample(11)
+    check(
+        "Quest 采集/getter 异常被吞并记进 errors（manifest 靠它溯源）",
+        "get_time_stamp_ns" in broken.errors
+        and sample.get("sdk_timestamp_ns") is None
+        and int(
+            quest_sample_to_row(sample, "head", "left")["quest/sdk_timestamp_ns"]
+        )
+        == -1,
+        f"{sorted(broken.errors)} {sample.get('sdk_timestamp_ns')!r}",
+    )
+
 
 def test_camera_monotonic(tmp_root: Path) -> None:
     """The monotonic column is optional: written only when the caller has one."""
@@ -528,6 +556,15 @@ def test_camera_monotonic(tmp_root: Path) -> None:
     check(
         "相机单调钟/无单调钟时 manifest 标记",
         info.get("monotonic_available") is False,
+        str(info),
+    )
+
+    dup_dir = tmp_root / "cam_duplicate"
+    with Hdf5Recorder(dup_dir, "head", "right", "right", ("cam0",), True) as rec:
+        info = rec.write_camera_timestamps("cam0", [base, base])
+    check(
+        "相机时间戳/重复时间戳计数写进 manifest 信息",
+        info.get("duplicate_timestamps") == 1,
         str(info),
     )
 
@@ -667,7 +704,7 @@ def test_camera_timestamp_guards(tmp_root: Path) -> None:
         )
     except RuntimeError as exc:
         unsorted = str(exc)
-    check("相机/单调钟列倒退时拒绝写入", unsorted is not None and "非单调递增" in unsorted,
+    check("相机/单调钟列倒退时拒绝写入", unsorted is not None and "倒退" in unsorted,
           (unsorted or "没有抛错")[:40])
 
     info = recorder.write_camera_timestamps(
@@ -736,7 +773,13 @@ def test_two_row_axes(tmp_root: Path) -> None:
     )
     broken.resize((cap_rows, broken.shape[1]))
 
-    recorder.write_meta({"alignment": "none", "rows": cap_rows})
+    manifest = recorder.manifest({"rows": cap_rows})
+    check(
+        "两轴/format_version 由 manifest 升到 5",
+        manifest.get("format_version") == 5,
+        str(manifest.get("format_version")),
+    )
+    recorder.write_meta(manifest)
     recorder.__exit__(None, None, None)
 
     with h5py.File(output_dir / "data.h5", "r") as handle:
@@ -749,7 +792,7 @@ def test_two_row_axes(tmp_root: Path) -> None:
             handle["quest/sdk_timestamp_ns"].shape == (quest_rows,),
         )
         check(
-            "两轴/quest 四列 SDK 时间戳都在",
+            "两轴/quest 四列 SDK + 两列主机接收时刻都在",
             all(
                 name in handle["quest"]
                 for name in (
@@ -757,9 +800,10 @@ def test_two_row_axes(tmp_root: Path) -> None:
                     "body_timestamp_ns",
                     "motion_timestamp_ns",
                     "body_joints_timestamp_ns",
+                    "host_unix_ns",
+                    "host_monotonic_ns",
                 )
-            )
-            and not any("host" in name for name in handle["quest"]),
+            ),
         )
         check(
             "两轴/quest 时间戳回读正确",
@@ -799,8 +843,9 @@ def test_two_row_axes(tmp_root: Path) -> None:
         )
         check(
             "两轴/meta 属性为 JSON 字符串且声明不做对齐",
-            handle["meta"].attrs["alignment"] == '"none"'
-            and handle["meta"].attrs["rows"] == "6",
+            json.loads(handle["meta"].attrs["alignment"]).startswith("none")
+            and handle["meta"].attrs["rows"] == "6"
+            and int(handle["meta"].attrs["format_version"]) == 5,
             str(dict(handle["meta"].attrs)),
         )
 
@@ -944,13 +989,20 @@ def test_config_file(tmp_root: Path) -> None:
         "# 整行注释\n"
         "camera_mode: cam0   # 行尾也算注释\n"
         "hand_rate: 90\n"
-        "view: true\n",
+        "view: true\n"
+        "ffmpeg: /opt/ffmpeg-7.0.2/ffmpeg\n",
         encoding="utf-8",
     )
     yaml_config = load_config_file(yaml_path)
     check(
         "配置/读 YAML 且注释被忽略",
-        yaml_config == {"camera_mode": "cam0", "hand_rate": 90, "view": True},
+        yaml_config
+        == {
+            "camera_mode": "cam0",
+            "hand_rate": 90,
+            "view": True,
+            "ffmpeg": "/opt/ffmpeg-7.0.2/ffmpeg",
+        },
         str(yaml_config),
     )
 
@@ -973,7 +1025,7 @@ def test_config_file(tmp_root: Path) -> None:
     view_parser = build_parser()
     apply_config(
         view_parser,
-        {"view": True, "view_fps": 15, "view_video": False},
+        {"view": True, "view_fps": 15, "view_video_fps": 8},
         path,
     )
     view_args = view_parser.parse_args([])
@@ -981,12 +1033,44 @@ def test_config_file(tmp_root: Path) -> None:
         "配置/实时视图可默认打开",
         view_args.view is True
         and view_args.view_fps == 15.0
-        and view_args.view_video is False,
-        f"{view_args.view!r} {view_args.view_fps!r} {view_args.view_video!r}",
+        and view_args.view_video_fps == 8.0,
+        f"{view_args.view!r} {view_args.view_fps!r} {view_args.view_video_fps!r}",
     )
     check(
         "配置/实时视图命令行可关掉",
         view_parser.parse_args(["--no-view"]).view is False,
+    )
+
+    ffmpeg_parser = build_parser()
+    apply_config(ffmpeg_parser, yaml_config, yaml_path)
+    ffmpeg_args = ffmpeg_parser.parse_args([])
+    check(
+        "配置/ffmpeg 路径可写在文件里",
+        ffmpeg_args.ffmpeg == "/opt/ffmpeg-7.0.2/ffmpeg",
+        ffmpeg_args.ffmpeg,
+    )
+    check(
+        "配置/ffmpeg 命令行覆盖文件",
+        ffmpeg_parser.parse_args(["--ffmpeg", "/usr/local/bin/ffmpeg"]).ffmpeg
+        == "/usr/local/bin/ffmpeg",
+    )
+
+    gate_parser = build_parser()
+    apply_config(
+        gate_parser,
+        {"no_wait": True, "quest_ready_samples": 5},
+        path,
+    )
+    gate_args = gate_parser.parse_args([])
+    check(
+        "配置/启动闸门参数可写文件",
+        gate_args.no_wait is True and gate_args.quest_ready_samples == 5,
+        f"no_wait={gate_args.no_wait!r} "
+        f"ready={gate_args.quest_ready_samples!r}",
+    )
+    check(
+        "配置/--no-wait 命令行可打开",
+        build_parser().parse_args(["--no-wait"]).no_wait is True,
     )
 
     for bad_config, label in (
@@ -1054,7 +1138,8 @@ def test_startup_failure(tmp_root: Path) -> None:
     """Failed startup keeps diagnostics without creating a misleading HDF5."""
     from camera_ffmpeg import FfmpegCamera
 
-    output_dir = tmp_root / "startup_failure"
+    output_dir = tmp_root / "startup_failure_abandoned"
+    failure_dir = tmp_root / "_startup_failures" / "20261127_120000_camera"
     camera_dir = output_dir / "cameras"
     camera = FfmpegCamera(
         "left_cam0",
@@ -1072,7 +1157,7 @@ def test_startup_failure(tmp_root: Path) -> None:
         encoding="utf-8",
     )
     failure = write_startup_failure(
-        output_dir,
+        failure_dir,
         RuntimeError("等待摄像头画面超时"),
         started_at=datetime.now().astimezone(),
         cap_side="left",
@@ -1100,9 +1185,20 @@ def test_startup_failure(tmp_root: Path) -> None:
         not (output_dir / "data.h5").exists(),
     )
     check(
-        "启动失败/保留命令和日志",
+        "启动失败/保留命令和日志到 _startup_failures",
         "v4l2" in (camera_payload["command"] or [])
-        and "No frames received" in camera_payload["log_tail"],
+        and "No frames received" in camera_payload["log_tail"]
+        and failure.name == "startup_failure.json"
+        and failure.parent == failure_dir
+        and (failure_dir / "cameras" / "left_cam0.log").is_file()
+        and camera_payload["log_copy_error"] is None,
+        str(camera_payload),
+    )
+    check(
+        "启动失败/预录 mkv 不保留、路径标 removed",
+        camera_payload["video"] is None
+        and camera_payload["video_removed"] is True
+        and not (failure_dir / "cameras" / "left_cam0.mkv").exists(),
         str(camera_payload),
     )
 
@@ -1303,9 +1399,146 @@ def test_camera_preview(tmp_root: Path) -> None:
     )
 
 
+def test_wireless_adb() -> None:
+    """mDNS discovery and pair-then-connect flow, without touching a device."""
+    text = (
+        "List of discovered mdns services\n"
+        "adb-1\t_adb-tls-connect._tcp\t192.168.1.5:41234\n"
+        "adb-2\t_adb-tls-pairing._tcp\t192.168.1.5:37123\n"
+        "garbage line\n"
+    )
+    parsed = parse_mdns_services(text)
+    check(
+        "无线/解析 connect 服务",
+        parsed["connect"] == [("192.168.1.5", 41234)],
+        str(parsed),
+    )
+    check(
+        "无线/解析 pairing 服务",
+        parsed["pairing"] == [("192.168.1.5", 37123)],
+        str(parsed),
+    )
+    check(
+        "无线/忽略非 adb-tls 行",
+        parse_mdns_services("List of discovered mdns services")
+        == {"connect": [], "pairing": []},
+    )
+
+    parser = build_parser()
+    check(
+        "无线/collect_cap 有 --quest-wireless",
+        parser.parse_args(["--quest-wireless"]).quest_wireless is True,
+    )
+    check(
+        "无线/--quest-wireless 默认关闭",
+        parser.parse_args([]).quest_wireless is False,
+    )
+
+    class FakeWireless(QuestAdb):
+        def __init__(self) -> None:
+            super().__init__("adb", Path("/nonexistent.apk"), "pkg", 5555)
+            self.commands: list[tuple[str, ...]] = []
+            self.paired = False
+
+        def mdns_services(self) -> dict[str, list[tuple[str, int]]]:
+            if self.paired:
+                return {"connect": [("10.0.0.2", 41000)], "pairing": []}
+            return {"connect": [], "pairing": [("10.0.0.2", 37000)]}
+
+        def connect_wireless_candidate(
+            self, host: str, port: int, wait_seconds: float = 4.0
+        ) -> str | None:
+            if self.paired and port == 41000:
+                return f"{host}:{port}"
+            return None
+
+        def run(self, args: Any, **kwargs: Any) -> Any:
+            self.commands.append(tuple(args))
+            if args[0] == "pair":
+                self.paired = True
+                return types.SimpleNamespace(
+                    returncode=0, stdout="Successfully paired", stderr=""
+                )
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def _save_ip(self, ip: str) -> None:
+            self.saved_ip = ip
+
+    adapter = FakeWireless()
+    serial = adapter.pair_and_connect(ask=lambda prompt: "123456")
+    check("无线/配对后拿到连接串", serial == "10.0.0.2:41000", str(serial))
+    check(
+        "无线/adb pair 命令正确",
+        ("pair", "10.0.0.2:37000", "123456") in adapter.commands,
+        str(adapter.commands),
+    )
+
+    class FakeChoose(QuestAdb):
+        def __init__(self) -> None:
+            super().__init__("adb", Path("/nonexistent.apk"), "pkg", 5555)
+            self.prepared: str | None = None
+
+        def devices(self) -> dict[str, str]:
+            return {"USB123": "device"}
+
+        def mdns_services(self) -> dict[str, list[tuple[str, int]]]:
+            return {"connect": [], "pairing": []}
+
+        def pair_and_connect(self, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("USB 已可用时不应提示配对")
+
+        def _prepare_selected_device(
+            self,
+            serial: str,
+            requested_ip: str | None,
+            allow_usb_only: bool,
+            keep_usb_adb: bool = False,
+        ) -> Any:
+            self.prepared = serial
+            return "USB_FALLBACK"
+
+    chooser = FakeChoose()
+    result = chooser.choose_device(
+        requested_serial=None,
+        requested_ip=None,
+        saved_ip=None,
+        allow_usb_only=False,
+        keep_usb_adb=True,
+        prefer_wireless=True,
+    )
+    check(
+        "无线/有 USB 且无无线服务时不提示、回退 USB",
+        result == "USB_FALLBACK" and chooser.prepared == "USB123",
+        f"{result!r} {chooser.prepared!r}",
+    )
+
+
 def test_misc() -> None:
     check("杂项/ffprobe 帧率解析", parse_rate("30/1") == 30.0 and parse_rate("x") == 0.0)
     parser = build_parser()
+    check(
+        "杂项/--ffmpeg 参数存在且默认 auto",
+        parser.parse_args([]).ffmpeg == "auto",
+    )
+    check(
+        "杂项/--ffmpeg 可覆盖路径",
+        parser.parse_args(["--ffmpeg", "/x/ffmpeg"]).ffmpeg == "/x/ffmpeg",
+    )
+    check(
+        "杂项/ffmpeg auto 表示查环境变量与 PATH",
+        resolve_ffmpeg("auto") is None
+        and resolve_ffmpeg(None) is None
+        and resolve_ffmpeg("/x/ffmpeg") == "/x/ffmpeg",
+    )
+    service_script = Path("/opt/apps/roboticsservice/runService.sh")
+    service_argv = pc_service_command(service_script)
+    check(
+        "杂项/PC Service 经 bash 启动",
+        len(service_argv) == 2
+        and Path(service_argv[0]).name == "bash"
+        and service_argv[1] == str(service_script),
+        str(service_argv),
+    )
     check(
         "杂项/阈值参数已移除",
         not any("--max-skew-ms" in action.option_strings for action in parser._actions)
@@ -1579,6 +1812,10 @@ def test_quest_view(tmp_root: Path) -> None:
         quest["body_timestamp_ns"] = np.full(rows, -1, dtype=np.int64)
         quest["motion_timestamp_ns"] = np.full(rows, -1, dtype=np.int64)
         quest["body_joints_timestamp_ns"] = np.full((rows, 24), -1, dtype=np.int64)
+        quest["host_unix_ns"] = stamps + 2_000_000_000
+        quest["host_monotonic_ns"] = (
+            stamps - stamps[0] + 6_000_000_000
+        )
         quest["sequence"] = np.arange(20, 20 + rows, dtype=np.int32)
         quest["pose_6d"] = pose
         quest["tracked"] = np.ones(rows, dtype=bool)
@@ -1603,7 +1840,34 @@ def test_quest_view(tmp_root: Path) -> None:
                 pose_source="controller",
                 pose_side="left",
             )
+            host_payload = load_quest_view(
+                opened,
+                100,
+                pose_source="controller",
+                pose_side="left",
+                alignment="host",
+                cap_unix_ns=int(stamps[0]),
+            )
+            auto_payload = load_quest_view(
+                opened,
+                100,
+                pose_source="controller",
+                pose_side="left",
+                alignment="auto",
+                cap_unix_ns=int(stamps[0]),
+            )
 
+    check(
+        "Quest 可视化/host 用主机接收时刻且 auto 会选中它",
+        host_payload is not None
+        and host_payload["alignment"] == "host"
+        and host_payload["time_source"] == "host_unix_ns"
+        and host_payload["time_based"] is True
+        and host_payload["time"][0] == 2.0
+        and auto_payload is not None
+        and auto_payload["alignment"] == "host",
+        str(host_payload and (host_payload["alignment"], host_payload["time"][:2])),
+    )
     check(
         "Quest 可视化/独立时间轴且明确未对齐",
         payload is not None
@@ -1677,10 +1941,28 @@ def test_quest_view(tmp_root: Path) -> None:
         aligned is not None
         and aligned["alignment"] == QUEST_ALIGNMENT_SDK_UNIX
         and aligned["time_unit"] == "s"
-        and aligned["alignment_note"] == QUEST_ALIGNED_NOTE
+        and aligned["alignment_note"] == QUEST_ALIGNED_VERIFIED_NOTE
         and aligned["time"][0] == 0.0
         and aligned["time"][3] is None,
         str(aligned and aligned["time"]),
+    )
+
+    # unix 模式：不要报告，SDK 戳直接当主机墙钟 → 同样是「相对手套首帧秒」。
+    with h5py.File(path, "r") as opened:
+        plain = load_quest_view(
+            opened,
+            100,
+            alignment=QUEST_ALIGNMENT_UNIX,
+            cap_unix_ns=base_ns,
+        )
+    check(
+        "Quest 可视化/unix 模式免报告也可对齐",
+        plain is not None
+        and plain["alignment"] == QUEST_ALIGNMENT_UNIX
+        and plain["time_unit"] == "s"
+        and plain["alignment_note"] == QUEST_ALIGNED_NOTE
+        and plain["time"][0] == 0.0,
+        str(plain and plain["time"][:3]),
     )
 
     rejected = dict(report)
@@ -1731,7 +2013,7 @@ def test_clock_probe_report() -> None:
 
     frozen = [dict(row) for row in rows]
     frozen_sdk = int(frozen[10]["sdk_timestamp_ns"])
-    for index in range(10, 40):
+    for index in range(10, 160):
         frozen[index]["sdk_timestamp_ns"] = frozen_sdk
     failed = evaluate_clock_samples(frozen, target_duration_s=2.0)
     check(
@@ -1740,6 +2022,20 @@ def test_clock_probe_report() -> None:
         and any("连续重复" in reason for reason in failed["failures"]),
         str(failed["failures"]),
     )
+
+    # A 120 Hz pull loop outruns the SDK update, so a repeated timestamp for a
+    # few rows is normal; only a duration over one second is a frozen clock.
+    duplicated = []
+    for row in rows:
+        duplicated.append(dict(row))
+        duplicated.append(dict(row))
+    dupes = evaluate_clock_samples(duplicated, target_duration_s=2.0)
+    check(
+        "C8 探针/120 Hz 轮询重复不判失败",
+        dupes["passed"] is True
+        and dupes["metrics"]["max_same_timestamp_run"] == 2,
+        str(dupes["failures"]),
+    )
     short = evaluate_clock_samples(rows[:50], target_duration_s=2.0)
     check(
         "C8 探针/提前中断不能通过",
@@ -1747,6 +2043,267 @@ def test_clock_probe_report() -> None:
         and any("有效时长" in reason for reason in short["failures"]),
         str(short["failures"]),
     )
+
+
+def _pose_sample(sequence: int, x: float, tracked: bool = True) -> dict[str, Any]:
+    """Minimal Quest sample shape for SelectedPoseWatch / T3 tests."""
+    right_pose = {
+        "available": True,
+        "tracked": tracked,
+        "pose_xyzw": [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    }
+    left_pose = {
+        "available": True,
+        "tracked": False,
+        "pose_xyzw": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    }
+    empty_hand = {"active": False, "joint_count": 0, "joints_pose_xyzw": None}
+    return {
+        "sequence": sequence,
+        "tracked": tracked,
+        "sdk_timestamp_ns": 1_000_000_000 + sequence,
+        "body_timestamp_ns": 0,
+        "motion_timestamp_ns": 0,
+        "body_joints_timestamp_ns": [],
+        "head": {
+            "available": True,
+            "tracked": True,
+            "pose_xyzw": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        },
+        "controllers": {
+            "left": {"pose": left_pose, "grip": 0.0, "trigger": 0.0, "axis": [0.0, 0.0]},
+            "right": {"pose": right_pose, "grip": 0.0, "trigger": 0.0, "axis": [0.0, 0.0]},
+        },
+        "hands": {"left": dict(empty_hand), "right": dict(empty_hand)},
+        "buttons": {},
+    }
+
+
+def test_quest_sequence_floor(tmp_root: Path) -> None:
+    """Quest rows collected before the key are dropped by the sequence floor."""
+    class _Hand:
+        def __init__(self) -> None:
+            self.frames: queue.Queue[dict[str, Any]] = queue.Queue()
+
+    output_dir = tmp_root / "quest_floor"
+    recorder = Hdf5Recorder(
+        output_dir, "controller", "right", "right", (), True
+    )
+    recorder.__enter__()
+    stream = TimedStream(max_samples=10)
+    for sequence in (5, 6, 7, 8, 9):
+        stream.push(TimedSample(data=make_quest_sample(sequence)))
+    STOP_EVENT.set()
+    try:
+        pump_and_record(
+            recorder,
+            _Hand(),
+            stream,
+            0,
+            final=False,
+            quest_min_sequence=7,
+        )
+    finally:
+        STOP_EVENT.clear()
+    recorder.flush_quest()
+    with h5py.File(output_dir / "data.h5", "r") as handle:
+        sequences = handle["quest/sequence"][:].tolist()
+    check(
+        "启动闸门/sequence floor 丢掉按键前的 Quest 行",
+        sequences == [7, 8, 9],
+        str(sequences),
+    )
+    recorder.__exit__(None, None, None)
+
+
+def test_start_gate() -> None:
+    """Sticky selected-pose readiness + T3 warn-only; no hardware."""
+    import collect_cap
+
+    now = [0.0]
+    watch = SelectedPoseWatch(
+        "controller", "right", clock=lambda: now[0]
+    )
+    for index in range(10):
+        watch.update(_pose_sample(index + 1, index * 0.001), now=now[0])
+        now[0] += 0.008
+    check(
+        "启动闸门/连续有效即就绪",
+        watch.ready(required_samples=10),
+        f"consecutive={watch.consecutive_valid}",
+    )
+
+    frozen = _pose_sample(11, 0.009)
+    for _ in range(80):
+        watch.update(frozen, now=now[0])
+        now[0] += 0.008
+    check(
+        "启动闸门/位姿冻结 0.6 s 仍就绪（静止是合法数据）",
+        watch.ready(required_samples=10),
+        f"age={watch.age_s(now[0]):.3f}",
+    )
+
+    # Frozen from the very first sample is still valid/tracked data.
+    frozen_now = [0.0]
+    frozen_watch = SelectedPoseWatch(
+        "controller", "right", clock=lambda: frozen_now[0]
+    )
+    for index in range(10):
+        frozen_watch.update(
+            _pose_sample(index + 1, 0.123), now=frozen_now[0]
+        )
+        frozen_now[0] += 0.008
+    check(
+        "启动闸门/从未变化过的位姿也判就绪（valid/tracked 即可）",
+        frozen_watch.ready(required_samples=10),
+        f"changes={frozen_watch.changes}",
+    )
+
+    watch.update(_pose_sample(13, 0.5, tracked=False), now=now[0])
+    check(
+        "启动闸门/无效选定位姿清零连续计数",
+        watch.consecutive_valid == 0
+        and not watch.ready(required_samples=10),
+    )
+
+    # T3: a frozen selected pose only warns; it must not end the session.
+    collect_cap.ABORT_REASON = None
+    STOP_EVENT.clear()
+    monitor = RuntimeMonitor(
+        [],
+        _FakePoller(samples=100, valid_samples=100),
+        pose_source="controller",
+        pose_side="right",
+    )
+    for index in range(3):
+        monitor.note_quest(_pose_sample(index + 1, index * 0.001))
+    check(
+        "T3/选定位姿正常更新不告警",
+        monitor.pose_stale_warnings == 0,
+    )
+    assert monitor.pose_watch is not None
+    monitor.pose_watch.last_change = time.monotonic() - 6.0
+    monitor._next_process = 0.0
+    monitor.poll()
+    check(
+        "T3/选定位姿冻结 6 s 只 warn、不中止",
+        collect_cap.ABORT_REASON is None
+        and not STOP_EVENT.is_set()
+        and monitor.pose_stale_warnings >= 1,
+        f"abort={collect_cap.ABORT_REASON!r} "
+        f"warnings={monitor.pose_stale_warnings}",
+    )
+    check(
+        "T3/冻结最大时长记账",
+        monitor.pose_stale_max_s >= 5.0,
+        f"max={monitor.pose_stale_max_s}",
+    )
+
+    # A stale run warns once, not once per 1 Hz tick.
+    collect_cap.ABORT_REASON = None
+    STOP_EVENT.clear()
+    warn_monitor = RuntimeMonitor(
+        [],
+        _FakePoller(samples=100, valid_samples=100),
+        pose_source="controller",
+        pose_side="right",
+    )
+    warn_monitor.note_quest(_pose_sample(1, 0.0))
+    warn_monitor.note_quest(_pose_sample(2, 0.1))
+    assert warn_monitor.pose_watch is not None
+    warn_monitor.pose_watch.last_change = time.monotonic() - 2.0
+    warn_monitor._next_process = 0.0
+    warn_monitor.poll()
+    warn_monitor._next_process = 0.0
+    warn_monitor.poll()
+    check(
+        "T3/同一次冻结只告警一次",
+        warn_monitor.pose_stale_warnings == 1
+        and collect_cap.ABORT_REASON is None,
+        f"warnings={warn_monitor.pose_stale_warnings}",
+    )
+
+    collect_cap.ABORT_REASON = None
+    STOP_EVENT.clear()
+
+    # Start gate: with no Quest/cameras, live glove frames are enough.
+    class _FakeHand:
+        def __init__(self) -> None:
+            self.frames: queue.Queue[dict[str, Any]] = queue.Queue()
+            self.callback_count = 0
+
+    gate_args = types.SimpleNamespace(
+        pose_source="controller",
+        pose_side="right",
+        quest_ready_samples=10,
+        no_wait=True,
+        camera_start_timeout=1.0,
+    )
+    hand = _FakeHand()
+    stream = TimedStream(max_samples=10)
+    gate = StartGate(gate_args, None, stream, hand, [], [])
+    check("启动闸门/手套还没出帧不就绪", not gate.refresh())
+    for _ in range(10):
+        hand.frames.put(
+            {"timestamp_monotonic_ns": time.monotonic_ns()}
+        )
+        hand.callback_count += 1
+    check("启动闸门/手套连续出帧即就绪", gate.refresh())
+
+    # Cameras must start only after Quest/glove are ready. If is_ready (which
+    # includes the cameras) were the launch trigger, the gate would deadlock.
+    cam = _FakeCamera("cam0", progress=0)
+    hand = _FakeHand()
+    gate = StartGate(
+        gate_args, None, TimedStream(max_samples=10), hand, [cam], []
+    )
+    check(
+        "启动闸门/相机在源就绪前不启动",
+        not gate.is_ready() and not cam.started,
+    )
+    for _ in range(10):
+        hand.frames.put(
+            {"timestamp_monotonic_ns": time.monotonic_ns()}
+        )
+        hand.callback_count += 1
+    info = gate.wait()
+    check(
+        "启动闸门/源就绪后启动相机并完成（无死锁）",
+        cam.started
+        and info is not None
+        and info.camera_first_frame_s.get("cam0") is not None,
+        f"started={cam.started} info={info is not None}",
+    )
+
+    # The poller's deque can hold samples frozen before the gate; they must not
+    # count as "the pose just changed". The first refresh discards the backlog.
+    poller = _FakePoller(samples=100, valid_samples=100)
+    stream = TimedStream(max_samples=20)
+    for index in range(10):
+        stream.push(TimedSample(data=_pose_sample(index + 1, 0.5)))
+    hand = _FakeHand()
+    for _ in range(10):
+        hand.frames.put({"timestamp_monotonic_ns": time.monotonic_ns()})
+        hand.callback_count += 1
+    gate = StartGate(gate_args, poller, stream, hand, [], [])
+    gate.refresh()
+    check(
+        "启动闸门/待机缓冲不锚定冻结位姿",
+        gate.pose_watch.samples == 0 and not gate.sources_ready(),
+        f"samples={gate.pose_watch.samples}",
+    )
+    for index in range(10):
+        stream.push(
+            TimedSample(data=_pose_sample(100 + index, 0.5 + index * 0.001))
+        )
+    check(
+        "启动闸门/primed 后新样本有变化才算就绪",
+        gate.refresh(),
+        f"changes={gate.pose_watch.changes} ready={gate.sources_ready()}",
+    )
+
+    collect_cap.ABORT_REASON = None
+    STOP_EVENT.clear()
 
 
 def run_case(name: str, function: Any, *args: Any) -> None:
@@ -1763,7 +2320,7 @@ def run_case(name: str, function: Any, *args: Any) -> None:
 
 
 class _FakeCamera:
-    """只实现就绪检测用到的四个方法，不碰 ffmpeg。"""
+    """只实现运行期检查用到的三个方法，不碰 ffmpeg。"""
 
     def __init__(self, camera_id: str, progress: int = 0, failure: str | None = None) -> None:
         self.camera_id = camera_id
@@ -1771,6 +2328,13 @@ class _FakeCamera:
         self.failure = failure
         self.progress = progress
         self.stops = 0
+        self.started = False
+        self.start_monotonic_ns = 0
+
+    def start(self) -> None:
+        self.started = True
+        self.start_monotonic_ns = time.monotonic_ns()
+        self.progress = max(1, self.progress)
 
     def poll_health(self) -> None:
         if self.failure is not None:
@@ -1783,86 +2347,149 @@ class _FakeCamera:
         self.stops += 1
 
 
-def _quest_sample(sequence: int) -> TimedSample:
-    pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    return TimedSample(
-        data={
-            "sequence": sequence,
-            "tracked": True,
-            "head": {"pose_xyzw": pose, "tracked": True, "available": True},
-            "controllers": {},
-            "hands": {},
-        }
-    )
+class _FakePoller:
+    """只实现运行期检查用到的属性，不起线程。"""
+
+    def __init__(
+        self,
+        failure: Exception | None = None,
+        samples: int = 0,
+        valid_samples: int = 0,
+    ) -> None:
+        self.failure = failure
+        self.samples = samples
+        self.valid_samples = valid_samples
+        self.overruns = 0
 
 
-def test_source_readiness() -> None:
-    """就绪检测必须是非阻塞的，而且只能判死自己那一路。"""
-    good = _FakeCamera("cam0")
-    tracker = CameraReadiness([good], timeout_s=60.0, required_samples=3)
-    counts = []
-    for step in range(3):
-        good.progress += 1
-        counts.append(bool(tracker.poll()))
+def test_runtime_monitor() -> None:
+    """运行期检查：只查配置了的源，宽限期内不误报，失效就中止整场。"""
+    import collect_cap
+
+    def fresh(cameras, poller=None, grace: float = 0.0):
+        collect_cap.ABORT_REASON = None
+        STOP_EVENT.clear()
+        monitor = RuntimeMonitor(cameras, poller, camera_grace_s=grace)
+        monitor.note_cap()
+        monitor._next_process = 0.0
+        monitor._next_frames = 0.0
+        return monitor
+
+    monitor = fresh([_FakeCamera("cam0")], grace=60.0)
+    monitor.poll()
+    check("首帧宽限期内没有出帧不中止", collect_cap.ABORT_REASON is None)
+
+    monitor = fresh([_FakeCamera("cam0")], grace=0.0)
+    monitor.CAMERA_STALL_S = 0.0
+    monitor.poll()
     check(
-        "相机连续 N 帧进度才算就绪",
-        counts == [False, False, True] and tracker.pending == [],
-        f"{counts}",
+        "宽限过后一帧都没有也算停滞并中止",
+        "没有新帧" in (collect_cap.ABORT_REASON or "")
+        and "进度停在 0" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
 
-    dead = _FakeCamera("cam1")
-    tracker = CameraReadiness([dead], timeout_s=0.0, required_samples=3)
-    tracker.poll()
+    cam = _FakeCamera("cam0", progress=5)
+    monitor = fresh([cam], grace=0.0)
+    monitor.poll()
+    check("有帧时先记下首帧时刻", monitor.first_frame_s.get("cam0") is not None)
+    monitor.CAMERA_STALL_S = 0.0
+    monitor._next_frames = 0.0
+    monitor.poll()
     check(
-        "相机超时只判死这一路并给出原因",
-        "cam1" in tracker.failed and "超时" in tracker.failed["cam1"],
-        tracker.failed.get("cam1", "")[:40],
+        "出过帧后停滞即中止",
+        "没有新帧" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
 
-    sick = _FakeCamera("cam2", failure="ffmpeg 退出码 1")
-    tracker = CameraReadiness([sick], timeout_s=60.0, required_samples=3)
-    tracker.poll()
+    monitor = fresh([_FakeCamera("cam0", failure="ffmpeg 退出码 1")], grace=60.0)
+    monitor.poll()
     check(
-        "相机进程已死时立刻判死，不必等超时",
-        tracker.failed.get("cam2") == "ffmpeg 退出码 1",
-        tracker.failed.get("cam2", ""),
+        "相机进程退出即中止",
+        "ffmpeg 退出码 1" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
 
-    stream = TimedStream(max_samples=8)
-    quest = QuestReadiness(stream, "head", "right", timeout_s=60.0, required_samples=3)
-    results = []
-    for sequence in range(3):
-        stream.push(_quest_sample(sequence))
-        results.append(quest.poll())
+    monitor = fresh([], _FakePoller(failure=RuntimeError("boom")))
+    monitor.poll()
     check(
-        "Quest 连续 N 帧有效 pose 才算就绪",
-        results == [False, False, True] and quest.ready_wait_s is not None,
-        f"{results}",
+        "Quest 轮询异常即中止",
+        "Quest 轮询异常" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
 
-    empty = QuestReadiness(
-        TimedStream(max_samples=8), "head", "right", timeout_s=0.0, required_samples=3
+    monitor = fresh([], _FakePoller(samples=10))
+    monitor.poll()
+    monitor.QUEST_POLL_STALL_S = 0.0
+    monitor._next_process = 0.0
+    monitor.poll()
+    check(
+        "Quest 轮询计数停滞即中止",
+        "没有返回样本" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
-    empty.poll()
-    check("Quest 一直没样本时只记超时，不抛异常", empty.timed_out and not empty.ready)
 
-    dead_cam = _FakeCamera("cam9")
-    errors: dict[str, str] = {}
-    monitor = CaptureReadiness(
-        QuestReadiness(
-            TimedStream(max_samples=8), "head", "right", timeout_s=0.0, required_samples=3
+    monitor = fresh([], _FakePoller(samples=10, valid_samples=0))
+    monitor.QUEST_POLL_STALL_S = 1e9
+    monitor.QUEST_VALID_GRACE_S = 0.0
+    monitor.poll()
+    check(
+        "Quest 有样本但全无效即中止",
+        "没有任何有效 tracking" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
+    )
+
+    monitor = fresh([], _FakePoller(samples=10, valid_samples=10))
+    monitor.QUEST_POLL_STALL_S = 1e9
+    monitor.QUEST_VALID_STALL_S = 0.0
+    monitor.poll()
+    check(
+        "有效 tracking 中断即中止",
+        "没有有效 tracking" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
+    )
+
+    check(
+        "Quest 有效性/全零默认值无效",
+        not quest_sample_is_valid(
+            {"sdk_timestamp_ns": -1, "tracked": False}
         ),
-        CameraReadiness([dead_cam], timeout_s=0.0, required_samples=3),
-        {"cam9": dead_cam},
-        errors,
     )
+    check(
+        "Quest 有效性/正时间戳有效",
+        quest_sample_is_valid({"sdk_timestamp_ns": 123, "tracked": False}),
+    )
+    check(
+        "Quest 有效性/tracked 为真有效",
+        quest_sample_is_valid({"sdk_timestamp_ns": -1, "tracked": True}),
+    )
+
+    monitor = fresh([], None)
+    monitor.GLOVE_STALL_S = 1e9
     monitor.poll()
+    check("未配置的源不参与检查", collect_cap.ABORT_REASON is None)
+
+    monitor = fresh([], None)
+    monitor.GLOVE_STALL_S = 0.0
     monitor.poll()
     check(
-        "一路失败只记错误并停掉它自己，不抛异常",
-        "cam9" in errors and dead_cam.stops == 1 and monitor.idle,
-        f"stops={dead_cam.stops} idle={monitor.idle}",
+        "手套停滞即中止",
+        "手套" in (collect_cap.ABORT_REASON or ""),
+        collect_cap.ABORT_REASON or "",
     )
+
+    stream = TimedStream(max_samples=2)
+    for sequence in range(3):
+        stream.push(TimedSample(data={"sequence": sequence}))
+    kept = stream.drain()
+    check(
+        "Quest 缓冲满了丢最旧的样本并计数",
+        stream.dropped == 1 and [item.data["sequence"] for item in kept] == [1, 2],
+        f"dropped={stream.dropped} kept={[item.data['sequence'] for item in kept]}",
+    )
+
+    collect_cap.ABORT_REASON = None
+    STOP_EVENT.clear()
 
 
 def main() -> int:
@@ -1881,7 +2508,10 @@ def main() -> int:
         run_case("配置", test_config_file, tmp_root)
         run_case("手别选择", test_pose_side_selection, tmp_root)
         run_case("启动失败工件", test_startup_failure, tmp_root)
-        run_case("三源就绪检测", test_source_readiness)
+        run_case("三源运行期检查", test_runtime_monitor)
+        run_case("启动闸门与位姿冻结", test_start_gate)
+        run_case("启动闸门 sequence floor", test_quest_sequence_floor, tmp_root)
+        run_case("无线 ADB", test_wireless_adb)
         if shutil.which("ffprobe"):
             run_case("相机命令", test_camera_command, tmp_root)
             run_case("相机预览", test_camera_preview, tmp_root)

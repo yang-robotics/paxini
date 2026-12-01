@@ -1,8 +1,18 @@
 """Read-only Quest 3 payload builder for the replay viewer.
 
-The module does not align Quest samples with glove or camera rows. Quest
-timestamps remain on their own SDK time base, and the viewer labels that
-contract explicitly.
+The module never resamples Quest onto the camera grid -- that is
+``align_capture.py``'s job. It only decides which time axis to *draw* on:
+
+* ``auto`` (default) -- ``host`` when the file has ``quest/host_unix_ns``, else
+  ``unix``.
+* ``host`` -- render the host receive times as seconds relative to the glove's
+  first frame; no C8 report needed.
+* ``unix`` -- same axis using the SDK stamps (old files).
+* ``sdk_unix`` -- same axis through a passing C8 report's affine model.
+* ``none`` -- keep Quest on its own SDK time base (normalised progress).
+
+The payload says which one it used, and the viewer labels host / unix-unverified /
+C8-verified explicitly.
 """
 
 from __future__ import annotations
@@ -17,10 +27,45 @@ import numpy as np
 
 
 QUEST_ALIGNMENT = "none"
+#: SDK 时间戳就是主机墙钟，直接对齐（老文件）。
+QUEST_ALIGNMENT_UNIX = "unix"
+#: 经 C8 报告的时钟模型换算后再对齐（老文件）。
 QUEST_ALIGNMENT_SDK_UNIX = "sdk_unix"
+#: New captures carry `quest/host_unix_ns`: PC receive time, no C8.
+QUEST_ALIGNMENT_HOST = "host"
+#: Use host when present, else fall back to unix (default for new captures).
+QUEST_ALIGNMENT_AUTO = "auto"
+QUEST_ALIGNMENT_ACTIVE = (
+    QUEST_ALIGNMENT_UNIX,
+    QUEST_ALIGNMENT_HOST,
+    QUEST_ALIGNMENT_SDK_UNIX,
+)
 QUEST_ALIGNMENT_NOTE = "Quest 使用独立 SDK 时间轴，未做跨源时间对齐"
-QUEST_ALIGNED_NOTE = "Quest 已按 C8 验证的 Unix 时钟对齐到手套首帧"
-QUEST_ALIGNMENT_CHOICES = (QUEST_ALIGNMENT, QUEST_ALIGNMENT_SDK_UNIX)
+QUEST_ALIGNED_NOTE = "Quest 已按 Unix 墙钟对齐到手套首帧（未经 C8 验证）"
+QUEST_ALIGNED_HOST_NOTE = "Quest 已按主机接收时刻对齐到手套首帧（无需 C8）"
+QUEST_ALIGNED_VERIFIED_NOTE = "Quest 已按 C8 验证的 Unix 时钟对齐到手套首帧"
+QUEST_ALIGNMENT_CHOICES = (
+    QUEST_ALIGNMENT,
+    QUEST_ALIGNMENT_AUTO,
+    QUEST_ALIGNMENT_UNIX,
+    QUEST_ALIGNMENT_HOST,
+    QUEST_ALIGNMENT_SDK_UNIX,
+)
+
+
+def resolve_quest_alignment(handle: Any, alignment: str) -> str:
+    """``auto`` -> host when the new host columns are present, else unix.
+
+    The column is the capability; ``format_version`` 5 documents it. Keying on
+    the column keeps a partial old file safely on the ``unix`` fallback.
+    """
+    if alignment != QUEST_ALIGNMENT_AUTO:
+        return alignment
+    return (
+        QUEST_ALIGNMENT_HOST
+        if "quest" in handle and "quest/host_unix_ns" in handle
+        else QUEST_ALIGNMENT_UNIX
+    )
 
 
 def take_evenly(rows: int, limit: int) -> np.ndarray:
@@ -167,6 +212,7 @@ def load_quest_view(
     alignment: str = QUEST_ALIGNMENT,
     cap_unix_ns: int | None = None,
     clock_report: dict[str, Any] | None = None,
+    poll_rate_hz: float = 120.0,
 ) -> dict[str, Any] | None:
     """Build a compact, JSON-friendly Quest visualization payload.
 
@@ -177,6 +223,7 @@ def load_quest_view(
     """
     if alignment not in QUEST_ALIGNMENT_CHOICES:
         raise ValueError(f"未知 Quest 对齐模式：{alignment!r}")
+    alignment = resolve_quest_alignment(handle, alignment)
     if "quest" not in handle or "quest/sdk_timestamp_ns" not in handle:
         return None
     total = int(handle["quest/sdk_timestamp_ns"].shape[0])
@@ -190,6 +237,10 @@ def load_quest_view(
     sdk_valid_count, sdk_backwards, sdk_missing = _stamp_quality(sdk_raw)
     sdk_valid_fraction = sdk_valid_count / total
     sdk_max_run = _max_same_timestamp_run(sdk_raw)
+    rate = float(poll_rate_hz)
+    if not math.isfinite(rate) or rate <= 0.0:
+        rate = 120.0
+    sdk_max_run_s = sdk_max_run / rate
     sdk_usable = (
         sdk_valid_count >= 2
         and sdk_backwards == 0
@@ -211,48 +262,81 @@ def load_quest_view(
     alignment_mode = alignment
     alignment_note = QUEST_ALIGNMENT_NOTE
     alignment_clock_domain = None
-    if alignment == QUEST_ALIGNMENT_SDK_UNIX:
+    time_based = False
+    host_raw = (
+        handle["quest/host_unix_ns"][:].astype(np.int64)
+        if "quest/host_unix_ns" in handle
+        else None
+    )
+    if alignment == QUEST_ALIGNMENT_HOST:
         if not cap_unix_ns or cap_unix_ns <= 0:
-            raise ValueError("sdk_unix 对齐需要手套首帧 Unix 时间")
-        if clock_report is None:
-            raise ValueError("sdk_unix 对齐需要已验证的 C8 时钟报告")
-        limits = clock_report.get("thresholds") or {}
-        min_valid_fraction = float(limits.get("min_valid_fraction", 0.95))
-        max_backwards = int(limits.get("max_backwards_steps", 0))
-        max_run = int(limits.get("max_same_timestamp_run", 10))
-        failures: list[str] = []
-        if not sdk_usable:
-            failures.append("SDK 时间戳没有可用的递增时间轴")
-        if sdk_valid_fraction < min_valid_fraction:
-            failures.append(
-                f"有效时间戳比例 {sdk_valid_fraction:.3f} 低于 {min_valid_fraction:.3f}"
+            raise ValueError("Quest 主机接收时刻对齐需要手套首帧 Unix 时间")
+        if host_raw is None:
+            raise ValueError("host 对齐需要 quest/host_unix_ns 数据集")
+        time_values = []
+        for value in host_raw[index]:
+            value = int(value)
+            time_values.append(
+                None if value <= 0 else round((value - cap_unix_ns) / 1e9, 6)
             )
-        if sdk_backwards > max_backwards:
-            failures.append(f"时间戳倒退 {sdk_backwards} 次")
-        if sdk_max_run > max_run:
-            failures.append(
-                f"同一时间戳连续重复 {sdk_max_run} 次，超过 {max_run}"
-            )
-        if failures:
-            raise ValueError(
-                "当前 data.h5 不满足 C8 对齐条件：" + "；".join(failures)
-            )
-        model = (clock_report.get("models") or {}).get("host_unix")
-        if not isinstance(model, dict):
-            raise ValueError("C8 时钟报告缺少 host_unix 模型")
+        time_source = "host_unix_ns"
+        time_label = "相对手套首帧时间 (s)"
+        time_unit = "s"
+        alignment_note = QUEST_ALIGNED_HOST_NOTE
+        alignment_clock_domain = "host_unix"
+        time_based = True
+    elif alignment in QUEST_ALIGNMENT_ACTIVE:
+        if not cap_unix_ns or cap_unix_ns <= 0:
+            raise ValueError("Quest Unix 对齐需要手套首帧 Unix 时间")
+        model = None
+        if alignment == QUEST_ALIGNMENT_SDK_UNIX:
+            if clock_report is None:
+                raise ValueError("sdk_unix 对齐需要已验证的 C8 时钟报告")
+            limits = clock_report.get("thresholds") or {}
+            min_valid_fraction = float(limits.get("min_valid_fraction", 0.95))
+            max_backwards = int(limits.get("max_backwards_steps", 0))
+            max_run_s = float(limits.get("max_same_timestamp_run_s", 1.0))
+            failures: list[str] = []
+            if not sdk_usable:
+                failures.append("SDK 时间戳没有可用的递增时间轴")
+            if sdk_valid_fraction < min_valid_fraction:
+                failures.append(
+                    f"有效时间戳比例 {sdk_valid_fraction:.3f} 低于 {min_valid_fraction:.3f}"
+                )
+            if sdk_backwards > max_backwards:
+                failures.append(f"时间戳倒退 {sdk_backwards} 次")
+            if sdk_max_run_s > max_run_s:
+                failures.append(
+                    f"同一时间戳连续重复 {sdk_max_run} 次 / "
+                    f"{sdk_max_run_s:.3f} 秒，超过 {max_run_s:g} 秒"
+                )
+            if failures:
+                raise ValueError(
+                    "当前 data.h5 不满足 C8 对齐条件：" + "；".join(failures)
+                )
+            candidate = (clock_report.get("models") or {}).get("host_unix")
+            if not isinstance(candidate, dict):
+                raise ValueError("C8 时钟报告缺少 host_unix 模型")
+            model = candidate
+        # unix 模式下 model 保持 None：SDK 戳本身就是主机墙钟，不需要换算。
         time_values = []
         for value in sdk_raw[index]:
             value = int(value)
             if value <= 0:
                 time_values.append(None)
                 continue
-            host_unix = _sdk_to_unix_ns(value, model)
+            host_unix = _sdk_to_unix_ns(value, model) if model is not None else value
             time_values.append(round((host_unix - cap_unix_ns) / 1e9, 6))
         time_source = "sdk_timestamp_ns"
         time_label = "相对手套首帧时间 (s)"
         time_unit = "s"
-        alignment_note = QUEST_ALIGNED_NOTE
+        alignment_note = (
+            QUEST_ALIGNED_NOTE
+            if model is None
+            else QUEST_ALIGNED_VERIFIED_NOTE
+        )
         alignment_clock_domain = "unix_epoch"
+        time_based = True
     elif sdk_usable:
         time_values = _relative_ms(sdk_raw, index, sdk_base)
         time_source = "sdk_timestamp_ns"
@@ -345,11 +429,14 @@ def load_quest_view(
         "alignment": alignment_mode,
         "alignment_clock_domain": alignment_clock_domain,
         "alignment_note": alignment_note,
+        "time_based": time_based,
         "quality": {
             "sdk_valid_timestamps": sdk_valid_count,
             "sdk_missing_timestamps": sdk_missing,
             "sdk_backwards_steps": sdk_backwards,
             "sdk_max_same_timestamp_run": sdk_max_run,
+            "sdk_max_same_timestamp_run_s": float(sdk_max_run_s),
+            "poll_rate_hz": rate,
             "sdk_valid_fraction": float(sdk_valid_fraction),
             "sequence_gaps": sequence_gaps,
             "tracked_rows": int(np.count_nonzero(tracked_all)),

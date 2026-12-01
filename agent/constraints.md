@@ -18,12 +18,16 @@
 **违反了会怎样**：下游会拿到一份"看起来已经对齐"的数据，直接按行取数，整体错位
 而没有任何报错。历史上有一版对齐代码，被整体删除，**别加回来**。
 
-### 2. 只记设备/SDK 给的时间戳
+### 2. 设备/SDK 原值 + Quest 主机接收时刻
 
-**规则**：`cap/` 的两个钟由 pxhandsdk 帧结构自带；`quest/` 的四个由
-`quest3.collect_sample` 取。不要补主机侧读数。
+**规则**：`cap/` 的两个钟由 pxhandsdk 帧结构自带；`quest/` 的四个 SDK 时钟由
+`quest3.collect_sample` 取；自 format 5 起另有 `quest/host_unix_ns` /
+`host_monotonic_ns` 记 **PC 接收时刻**（对齐用，不冒充设备采样）。不要给手套或相机
+补别的主机侧读数；主机接收时刻不能当设备采样时刻用。
 
-**为什么**：补一个主机读数就引入了两条不同来源的时钟，下游无法判断该信哪个。
+**为什么**：设备的采样时刻只能由设备/SDK 给；PC 接收时刻是另一回事，只用于和
+相机/手套的主机轴对齐，不能替代采样时刻。再给手套或相机补一条主机读数，就会让同一
+来源出现两个不同语义的"时间"，下游无法判断该信哪个。
 
 **违反了会怎样**：混入的读数看起来"更精确"，实际带着用户态调度延迟，且与原有列
 不同源，会让时间质量统计失真。
@@ -51,7 +55,8 @@
 
 ### 5. 改 `cap/` 或 `quest/` 布局必须升 `format_version`
 
-**规则**：当前 `4`。改完在 `DOC/HDF5结构说明.md` 的版本变更表里写清改了什么。
+**规则**：当前 `5`（2026-11-27 起：`quest/host_*` 主机接收时刻）。改完在
+`DOC/HDF5结构说明.md` 的版本变更表里写清改了什么。
 
 **为什么**：下游按版本号决定怎么读。
 
@@ -99,39 +104,54 @@
 **规则**：改了分辨率、帧率、codec、USB 口、机器，都要重跑 `latency/` 下的程序。
 
 **为什么**：那个偏移是"首帧拍摄 → mkv 首次变大"的链路延迟，与具体硬件和系统负载
-绑定。
+绑定。同一台机器连测，整条链路会跳档，单次读数不能当常数。
+
+**当前值**（2026-11-21，原生 V4L2，`latency/records/ifnot-ubuntu.yaml`）：cam0
+**84.7 ms**、cam1 **87.6 ms**。下游取 cam0 那条给两路共用（差 2.9 ms，相对半帧忽略）。
 
 **违反了会怎样**：时间轴整体偏几十到几百毫秒，画面和关节角错开好几帧，策略学到
 "看到还没发生的动作"。
 
-### 9a. Quest 可视化必须保持独立时间轴
+### 9a. Quest 可视化的时间轴必须标注来源
 
-**规则**：C8 未确认前，查看器可以同页展示 Quest，并允许播放控件按归一化进度联动，
-但不得把 Quest 行映射成手套/相机时刻，也不得隐去“未做跨源时间对齐”提示。SDK
-时间戳不可用时只能降级为 sequence。位置/四元数曲线必须跟随本次 `pose_side`
-选择对应手柄；默认横轴是归一化进度，只有 C8 通过后才允许使用相对 Unix 秒轴。
+**规则**：查看器默认 `auto`：新采集按 `host_unix_ns` 主机接收时刻映射到手套 Unix 轴
+（与下游 host 口径一致），老文件回退 `unix`。界面上必须区分三种来源：「已按主机接收
+时刻对齐（无需 C8）」「已按 Unix 墙钟对齐（未经 C8 验证）」「已按 C8 验证的时钟对齐」，
+不得让观众以为它们等价。`--quest-align none` 时保持独立时间轴，只允许归一化进度联动；
+SDK 时间戳不可用时降级为 sequence。位置/四元数曲线必须跟随本次 `pose_side` 选择对应手柄。
 
 **违反了会怎样**：观众会把并排布局误认为物理同步，后续分析和训练样本会按错误时刻取数。
 
-### 9b. Quest 下游对齐必须由 C8 报告和文件质量双重门控
+### 9b. Quest 对齐有几条路，产物必须自证走了哪条
 
-**规则**：`Paxini-Align` 只在显式 `--quest-align sdk_unix` 时处理 Quest，并要求通过的
-`passed=true / clock_domain=unix_epoch` 报告；当前 `data.h5` 的有效时间戳比例、倒退和
-冻结重复还必须达到报告阈值。相机帧是主轴，取目标时刻之前最近的有效 Quest 样本；
-没有样本或超过 `--quest-max-age-ms` 时保留该行并写 `quest/valid=false`。
+**规则**：`Paxini-Align` **默认对齐 Quest**（`--quest-align auto`）：新采集有
+`quest/host_unix_ns` 时走 host（主机接收时刻，summary 标
+`alignment=host`、`clock_domain_verified=false`——host 是实测主机接收轴，不是 C8
+验证的 SDK 时钟域；不需要 C8）；老文件没有 host 列才回退 `unix`（把 SDK
+时间戳直接当主机墙钟用，产物写 `summary.quest.clock_domain_verified=false`，界面标
+「未经 C8 验证」）。要走 SDK 时钟域实证就显式 `--quest-align sdk_unix`，它要求通过的
+`passed=true / clock_domain=unix_epoch` 报告，且当前 `data.h5` 的有效时间戳比例、倒退
+和冻结重复达到报告阈值，否则不写文件。
 
-**为什么**：数值接近 Unix 纳秒、sequence 连续都不等于时钟域已验证。下游若自行猜测，
-会把错开几秒甚至整段冻结的 pose 当成同一时刻数据。
+相机帧是主轴，Quest 取目标时刻之前最近的一条**整行复制**（不插值）；超过
+`--quest-max-age-ms` 时保留该行并写 `quest/valid=false`。**不做四元数插值**：姿态是
+离散测量，nlerp 换来的半帧收益小于它掩盖的抖动。
 
-**违反了会怎样**：输出行数、类型和单调性都正常，但 Quest 与图像/手套静默错配。
-另外，C8 只证明时钟域和换算模型，**不证明 Quest 采样链路延迟已标定**。
+**为什么**：数值接近 Unix 纳秒、sequence 连续都不等于时钟域已验证。host 是 PC 接收
+时刻，不等于设备采样真值；unix 是约定；只有 sdk_unix（C8）验证了 SDK 四列的时钟域。
+**必须让产物和界面说清当前是哪条路**，否则三个月后没人分得清哪份数据经过验证。
+
+**违反了会怎样**：输出行数、类型和单调性都正常，但 Quest 与图像/手套静默错配，而且
+事后无从判断这份对齐是否可信。另外，C8 只证明时钟域和换算模型，**不证明 Quest 采样
+链路延迟已标定**。
 
 ## 代码结构
 
 ### 10. `quest3.py` 两边已分叉
 
-**规则**：`Cap_Quest/capture/quest3.py` 与 `Dex_Quest/quest3.py` 差异在
-`collect_sample` 和模块 docstring，不要再追求两份一致。
+**规则**：`Cap_Quest/capture/quest3.py` 与 `Dex_Quest/quest3.py` 已分叉：Cap 侧多了
+无线 ADB 配对/发现（`pair_and_connect`、`parse_mdns_services`）和
+`pc_service_command()`，Dex 侧没有。不要再追求两份一致。
 
 **违反了会怎样**：为了"统一"改动其中一份，另一条线的采集行为被悄悄改变。
 
@@ -143,21 +163,94 @@ Cap 输出原始 `data.h5`。
 **违反了会怎样**：拿 Cap 的"不对齐"去改 Dex，会破坏它已有的下游；拿 Dex 的对齐去改
 Cap，违反约束 1。
 
+## 运行期策略
+
+### 12. 配置了就算必需：缺一路就中止整场
+
+**规则**：手套始终必需；相机由 `--camera-mode` 决定、Quest 由 `--no-quest` 决定。
+只要配置了，启动失败或运行期**来源停摆**（poller 不增长、valid 归零、相机/手套没有新帧）
+都**中止整场**（`abort_recording()`），不降级成"少录一路照样录完"。具体判据：
+`valid_samples` 启动 10 s 宽限后仍为 0，或出过有效数据后 5 s 不增长；poller 样本 5 s
+不增长；相机/手套没有新帧。未配置的源不建对象、
+不检查。**例外**：选定位姿的数值冻结不是来源停摆，只按 §12.1 warn，不中止。
+
+**为什么**：训练样本要求手套 + 相机 + Quest 同时在场，缺一路的采集在训练侧等于整份
+作废。让它安静录完，比让它当场失败更贵 —— 后者只损失几分钟。
+
+**违反了会怎样**：有人为了"宽容一点"把某一路改回只告警，产物看起来完整、行数正常，
+但那一列全是 NaN，事后只能整份重采。
+
+### 12.1 按键是唯一的录制起点（2026-11-27）
+
+**规则**：`data.h5` 只在「准备完毕 + 按任意键」之后创建；Quest 和手套的待机期样本
+全部丢弃，相机保留按键前的预录（`manifest.cameras.*.pre_roll_s`，下游 Align 按公共
+窗口丢）。就绪判据是**选定位姿**连续 `--quest-ready-samples` 条有效；位姿静止不撤回就绪
+（静止是合法数据），不是 `quest/tracked`（它是头显/手柄/手部的或，手柄休眠时仍为 true），
+也不是采样计数。录制期选定位姿 1 s 未变化只 warn、不中止——SDK 没有 per-controller
+tracked 接口，逐位相同既可能是静止也可能是休眠，不能拿来中止整场。真正的中止判据是
+poller 卡死、`valid_samples` 宽限期后仍为 0/出过有效后 5 s 不增长、相机/手套没有新帧（§12）。
+
+**为什么**：Quest poller 比手套/相机先起，待机缓冲直接落盘会在 quest 组开头留一段
+按键前的数据；起点由按键定义，待机样本全部丢弃。选定位姿的“静止 vs 休眠”无法可靠
+区分，只保留 warn 和 `stale_max_s` 供事后判断。
+
+**违反了会怎样**：quest 组开头多一段按键前的数据；或者把静止的手柄误判成丢失而中止
+一场本来正常的采集。
+
+### 13. 中止必须走 `abort_recording()`，不许直接 raise
+
+**规则**：运行期故障用 `abort_recording(reason)` —— 它只写 `ABORT_REASON` + 置
+`STOP_EVENT`，让主线程走正常收尾。
+
+**为什么**：抛异常会跳过排空队列、停相机、回填视频时间戳、写 manifest，留下一个
+"能打开但没法归因"的残件。
+
+**违反了会怎样**：`data.h5` 里 `cameras/` 是空组、没有 `manifest.json`，你还得猜是
+哪一路出的问题。
+
 ## 环境
 
-### 12. 只能用 `python3.10`
+### 14. 只能用 `python3.10`
 
-**规则**：系统 `python3` 是 3.12 时，`import pxhandsdk` 能过但
-`hasattr(pxhandsdk, "PxCap3")` 为 `False`。
+**规则**：一律显式用 `python3.10`（venv 也用 3.10 建）。`python3` 在装了 conda 的机器上
+可能指向 3.12/3.14，此时 `import pxhandsdk` 能过但 `hasattr(pxhandsdk, "PxCap3")` 为 `False`。
 
 **违反了会怎样**：不是 ImportError，是后续 attribute 访问才炸，报错位置离真因很远。
 
-### 13. 不要用 venv
+### 15. Python 环境：`Paxini-Cap/.venv`（必须 `--system-site-packages`）
 
-**规则**：`python3.10 -m venv` 在这个环境里 ensurepip 会失败。一律
-`python3.10 -m pip install --user`。
+**规则**：在 `Paxini-Cap/` 下用**系统** Python 建 venv（写绝对路径 `/usr/bin/python3.10`，
+否则 conda 或旧 venv 的 `python3.10` 会抢先，见下面「违反了会怎样」），依赖装进 venv：
 
-### 14. 相机只有 V4L2 一条路（2026-11-20 起）
+```bash
+cd Paxini-Cap
+/usr/bin/python3.10 -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install --ignore-installed -r requirements.txt
+```
+
+每个新终端先 `source Paxini-Cap/.venv/bin/activate`。`Paxini-Cap/` 下三个代码目录
+（`Cap_Quest/`、`Paxini-Align/`、`py_demo/`）共用这一个环境；`Paxini-Dex/` 的 `.venv`
+是另一套，不要混用。
+
+**为什么**：`pxhandsdk` 随 deb 装到 `/usr/lib/python3/pxhandsdk/dist-packages`，只有
+`--system-site-packages` 的 venv 才看得见（纯 venv、conda 都是 `PxCap3` 缺失）。
+`--ignore-installed` 让 pip 把 numpy/h5py/matplotlib 装进 venv，而不是复用 `~/.local`
+的共享副本——否则别的工程一升级 numpy，回放就会 `_ARRAY_API not found`。
+
+**违反了会怎样**：
+- 用成 conda / 旧 venv 的 `python3.10` 建：venv 的 `home` 会指向那个解释器，`pxhandsdk`
+  仍然看不见；`cat Paxini-Cap/.venv/pyvenv.cfg` 里 `home` 必须是 `/usr/bin`。
+- 漏了 `--system-site-packages`：`import pxhandsdk` 可能过、但 `PxCap3` 缺失，手套起不来。
+  不用重建，软链一次即可：
+  `ln -sfn /usr/lib/python3/pxhandsdk/dist-packages/pxhandsdk .venv/lib/python3.10/site-packages/`
+- 漏了 `--ignore-installed`：numpy 仍来自 `~/.local`，回放随时被其他工程带崩。
+- 混用 `Paxini-Dex/.venv`：Dex 的依赖集与 Cap 不同，装包会互相覆盖。
+
+> 2026-11-26 修订：原规则“不要用 venv / ensurepip 会失败”来自 2026-11-16 的 WSL 时期，
+> 在原生 Ubuntu 22.04 上已不成立（`python3.10-venv` 已装，venv 内 pip 22.0.2 正常）。
+
+### 16. 相机只有 V4L2 一条路（2026-11-20 起）
 
 **规则**：不能把 UVC 经 USB/IP 转发给虚拟机或容器——等时包会丢，720p 从 30 fps 掉到
 5 fps。采集必须由直接插着相机的那台 Linux 主机自己做。
