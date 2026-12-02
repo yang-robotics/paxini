@@ -91,9 +91,9 @@ python3.10 ../Paxini-Align/align_capture.py <录制目录> \
 
 | 脚本 | 帧时间戳的构成 | 实测量级 |
 |---|---|---|
-| `latency/measure_camera_latency.py` | 墙钟 pts 本身，无锚点 | 几十毫秒（本机尚未实测） |
+| `latency/measure_camera_latency.py` | 墙钟 pts 本身，无锚点 | 原生 V4L2 实测 cam0 **84.7** / cam1 **87.6** ms（2026-11-21） |
 
-Ubuntu：
+原生 Ubuntu（唯一路径）：
 
 ```bash
 cd <repo>/Paxini-Cap/Cap_Quest
@@ -113,16 +113,18 @@ ffmpeg 必须是 5.0 以上（静态版装法见 `Paxini-Cap/README.md` §1.1）
 
 把弹出的二维码窗口移到两路都能看到的屏幕位置，占各自画面 1/4 以上。
 
-**成功判据**：解码率 > 30%、样本 ≥ 100、IQR < 20 ms。Ubuntu 版还要看「前后漂移」
-< 10 ms —— 超了说明测的时候系统时钟被步进过，或者相机在自动调曝光，结果不能用。
+**成功判据**：解码率 > 30%、样本 ≥ 100、IQR < 20 ms、「前后漂移」< 10 ms —— 超了说明
+测的时候系统时钟被步进过，或者相机在自动调曝光，结果不能用。
 
-**测完自动记账，不用手抄**：`latency/records/<电脑用户>-<win|ubuntu>.yaml`，
+**测完自动记账，不用手抄**：`latency/records/<电脑用户>-ubuntu.yaml`，
 一台机器一个文件，键是测量序号；日志末尾会打印「测量记录 … 第 N 次（合格）」。
 `--no-record` 可以跳过，用来调试。
 
-同一台机器不同时间的读数会**整体跳一档**：本机 2026-11-16 连测三次是
-189.7 → 287.2 → 192.3 ms，而 IQR 一直只有 5~6 ms。所以下游取数只许从台账读
-最近一次的合格值，别抄某个固定数字：
+同一台机器不同时间的读数会**整体跳一档**。本机 2026-11-16 在**已作废的
+WSL/DirectShow 路径**上连测三次是 189.7 → 287.2 → 192.3 ms，IQR 一直只有 5~6 ms
+—— 变的不是抖动，是驱动缓冲深度。那组数不能再用（路径已删），但「会跳档」这个现象
+仍成立；当前基线是 2026-11-21 原生 V4L2 的 cam0 84.7 / cam1 87.6 ms。
+所以下游取数只许从台账读最近一次的合格值，别抄某个固定数字：
 
 ```python
 import sys; sys.path.insert(0, "Paxini-Cap/Cap_Quest/latency")
@@ -135,10 +137,8 @@ median = entry["median_ms"]
 台账里每条带 `delta_prev_ms`（与上一条同参数的差），超过 20 ms 时测量当场警告，
 说明链路变了 —— 先重测确认，别直接拿去修时间轴。
 
-结果怎么用：
-
-- Windows：`timestamp_unix_ns` 和 `timestamp_monotonic_ns` **两列都减**
-- Ubuntu：只有 `timestamp_unix_ns` 一列，减它
+结果怎么用：只有 `timestamp_unix_ns` 一列，减它。2026-11-17 及更早的老文件里可能还有
+`timestamp_monotonic_ns`（WSL 路径写的），那种文件两列都要减；当前路径不再写那一列。
 
 ## 6. 看采到的数据
 

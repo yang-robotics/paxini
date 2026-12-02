@@ -105,6 +105,7 @@ SDK 时钟域）。老文件没有 host 列才回退 `unix`（同样标 false）
 | 视频采集与 pts 回填 | `camera_ffmpeg.py` |
 | Quest 连接与样本读取 | `quest3.py` |
 | 采集主循环节拍 | `collect_cap.py` 的 `pump_and_record` |
+| 按键开始 / 待机闸门 / 运行期中止 | `collect_cap.py` 的 `StartGate` / `RuntimeMonitor`（改前先读 `agent/constraints.md` §12） |
 | 手套零点标定 / 静态磁检测 | `hand_calib.py`（闸门在 `check_*_gate`，判据见 `DOC/标定.md` §1） |
 
 数据写入是批量的：`Hdf5Recorder.write_cap` 攒满 `FLUSH_ROWS = 100`（120 Hz 下约
