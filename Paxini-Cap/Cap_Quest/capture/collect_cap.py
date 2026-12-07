@@ -20,16 +20,17 @@ Timing policy (deliberately different from ``Dex_Quest/collect_hand_pose.py``):
   explicitly **not** the headset sampling instant. The glove/camera columns are
   unchanged; do not append another host reading to them.
 
-Startup is split into a standby gate and a recording session. The Quest poller
-and the glove run while the gate waits for a real selected pose and real glove
-frames; once both are live the cameras start and the gate waits for each one's
-first frame. Only then does the terminal print "准备完毕" and wait for a single
-key press. The key is the recording start: `data.h5` is created there, and the
-standby Quest/glove buffers are discarded, so neither group carries pre-key rows.
-The cameras keep recording through the standby window (their mkv contains a
-pre-roll, exactly like the historical camera-first start); downstream Align
-drops frames outside the common window. A camera is never restarted, so the
-camera latency/timestamp code is untouched.
+Startup is split into a standby gate and one or more recording segments. The
+Quest poller and the glove run while the gate waits for a real selected pose and
+real glove frames. Space starts a segment: the cameras are started *then* (each
+segment has its own mkv), their first frames are awaited, and only after that is
+`data.h5` created and the first row written. The standby and camera-warm-up
+Quest/glove buffers are discarded, so neither group carries pre-segment rows.
+Space (or `--duration`) ends the segment; `d` twice discards it; Ctrl+C ends the
+whole session after finalising the current segment. Cameras are restarted per
+segment on purpose: no pre-roll survives a long reset wait, and the camera
+window starts before the glove window (downstream Align trims the few warm-up
+frames that have no glove row).
 
 Health is checked from the capture loop, so a source that is still coming up
 never holds up the rows already flowing. A configured source that stops
@@ -60,7 +61,7 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -133,6 +134,7 @@ BODY_JOINT_TIMESTAMP_CAPACITY = 24
 CAMERA_SLOTS = ("cam0", "cam1")
 HAND_SIDES = ("left", "right")
 POSE_SIDE_CHOICES = ("auto",) + HAND_SIDES
+CONTROL_SIDE_CHOICES = ("auto", "left", "right")
 ANGLE_FIELDS = [
     "index_proximal",
     "index_distal",
@@ -187,15 +189,25 @@ EMERGENCY_SAVE_TIMEOUT_S = 5.0
 # The recorder writing right now, so a signal handler or the shutdown watchdog can
 # still save it. Module level because a signal handler only receives (signum, frame).
 ACTIVE_RECORDER: "Hdf5Recorder | None" = None
+#: The cbreak-mode terminal reader, so the emergency exit can restore the tty.
+ACTIVE_KEY_READER: "KeyReader | None" = None
 SHUTDOWN_TIMEOUT_S = 30.0
 # Coarse sanity check: if a camera starts much later than the glove it is the
-# wrong source (coverage gap). A camera that starts *earlier* is normal under
-# the key-start model (it records a pre-roll), so that direction has its own
-# upper bound below.
+# wrong source (coverage gap). Under multi-segment mode each segment starts
+# its cameras after the key and creates data.h5 after their first frames, so a
+# camera that starts *earlier* than the glove is only the short warm-up gap;
+# a large gap in that direction still means the wrong source/coverage.
 SESSION_START_TOLERANCE_S = 5.0
-#: Warn only when the camera pre-roll exceeds this many seconds; a short
-#: pre-key pre-roll is expected (the camera is live before the key).
+#: Warn only when the camera pre-roll exceeds this many seconds. Multi-segment
+#: mode no longer keeps a pre-key/pre-standby pre-roll; this guards old files
+#: and any future backend that starts cameras early again.
 CAMERA_PRE_ROLL_WARN_S = 60.0
+#: Keep the camera running this long after the last recorded row, so a non-zero
+#: downstream camera delay (--delay-ms) cannot trim the tail grid points.
+CAMERA_TAIL_S = 0.2
+#: Wait at most this long for one fresh Quest sample before creating data.h5.
+#: It puts the Quest valid window ahead of the first camera grid row.
+QUEST_PRIME_TIMEOUT_S = 1.0
 FLUSH_ROWS = 100
 
 # -- start gate (key press starts the recording) --
@@ -281,6 +293,9 @@ def emergency_save_and_exit(reason: str, exit_code: int = 130) -> None:
     Ctrl+C. Only the pending rows are at stake here, but they are the difference
     between a readable file and a 48-byte stub, so it is worth a few milliseconds.
     """
+    reader = ACTIVE_KEY_READER
+    if reader is not None:
+        reader.restore()
     recorder = ACTIVE_RECORDER
     if recorder is None:
         error(f"{reason}：没有活动中的写入器，直接退出")
@@ -598,8 +613,9 @@ class SelectedPoseWatch:
         """Readiness is valid/tracked samples, not motion.
 
         A still hand is valid data; requiring a recent change withdrew the
-        banner while the operator was reading it and blew the camera pre-roll
-        up to 36 s (2026-11-27 run). Liveness is judged by the sample stream
+        banner while the operator was reading it and blew the old camera
+        pre-roll up to 36 s (2026-11-27 run, before the multi-segment flow).
+        Liveness is judged by the sample stream
         (poller samples / SDK timestamps), not by the pose value moving.
         """
         return self.consecutive_valid >= max(1, int(required_samples))
@@ -667,57 +683,231 @@ def wait_for_camera_first_frames(
     return first_at
 
 
-def read_start_key(guard: Callable[[], bool]) -> str:
-    """Wait for one key press; return ``key`` / ``lost`` / ``abort``.
+class KeyReader:
+    """Single-key input for the whole interactive session.
 
-    ``guard`` is called on every poll while no key is available; it drains the
-    Quest/glove buffers and re-checks readiness. Returning False from ``guard``
-    means the sources stopped being ready, so the caller withdraws the
-    "准备完毕" banner instead of starting on stale data.
-
-    The terminal is put in cbreak mode: no Enter needed, echo off, but ``ISIG``
-    stays enabled so Ctrl+C still works. The original attributes are restored
-    in ``finally`` even when the caller raises.
+    cbreak is kept for the session instead of being toggled around each read:
+    in canonical mode a lone space is buffered until Enter and ``select()``
+    never sees it. ``ISIG`` stays enabled, so Ctrl+C still reaches the normal
+    stop handler. The original attributes are restored from ``close`` and also
+    from the emergency-exit path, because ``os._exit()`` skips ``finally``.
     """
-    if termios is None or tty is None:  # pragma: no cover - Windows
-        raise RuntimeError(
-            "单键确认需要 POSIX 终端（termios）；当前平台不支持。"
-            "请加 --no-wait 跳过按键"
-        )
-    if not sys.stdin.isatty():
-        raise RuntimeError(
-            "需要按任意键开始，但 stdin 不是终端（nohup/管道/重定向）。"
-            "请直接在终端运行，或加 --no-wait 让它就绪后自动开始"
-        )
-    fd = sys.stdin.fileno()
-    original = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        while not STOP_EVENT.is_set():
+
+    def __init__(self) -> None:
+        self.fd: int | None = None
+        self._original: Any = None
+        self._closed = False
+
+    def open(self) -> None:
+        if termios is None or tty is None:
+            raise RuntimeError(
+                "按键采集需要 POSIX 终端（termios）；请加 --no-wait 自动开始"
+            )
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "需要按键，但 stdin 不是终端（nohup/管道/重定向）；"
+                "请在终端里运行，或加 --no-wait"
+            )
+        self.fd = sys.stdin.fileno()
+        self._original = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        self._closed = False
+
+    def read(self, timeout: float = 0.0) -> bytes | None:
+        """Return one byte, ``b""`` on EOF, or ``None`` when nothing is ready."""
+        if self.fd is None or self._closed:
+            return None
+        try:
+            readable, _, _ = select.select(
+                [self.fd], [], [], max(0.0, float(timeout))
+            )
+        except InterruptedError:
+            return None
+        if not readable:
+            return None
+        try:
+            return os.read(self.fd, 1)
+        except InterruptedError:
+            return None
+        except OSError:
+            return b""
+
+    def flush(self) -> None:
+        """Drop keys that arrived while the program was busy."""
+        if self.fd is None or termios is None:
+            return
+        try:
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+        except (termios.error, OSError):
+            pass
+
+    def restore(self) -> None:
+        if (
+            self._original is not None
+            and self.fd is not None
+            and termios is not None
+        ):
             try:
-                readable, _, _ = select.select([fd], [], [], KEY_POLL_S)
-            except InterruptedError:  # a signal (Ctrl+C) arrived mid-select
+                termios.tcsetattr(
+                    self.fd, termios.TCSADRAIN, self._original
+                )
+            except (termios.error, OSError):
+                pass
+        self._original = None
+        self._closed = True
+
+    def close(self) -> None:
+        self.restore()
+
+
+
+class ControllerControl:
+    """Edge-detect button presses on the *unused* Quest controller.
+
+    The control controller is the one whose pose is not the selected pose
+    source: with ``--pose-side right`` it is the left controller, and vice
+    versa. Button state lives in every Quest sample (``sample["buttons"]``) as
+    booleans, independent of whether that controller is tracked, so the poller
+    feeds it here at every drain point.
+
+    Buttons are edge-triggered (released -> pressed): a held button produces
+    exactly one event, and the first observation of a button is only a
+    baseline, never an event (a button that was already held when the session
+    started must not look like a press).
+    """
+
+    def __init__(self, side: str) -> None:
+        if side not in HAND_SIDES:
+            raise ValueError(f"未知控制手柄：{side!r}")
+        self.side = side
+        if side == "left":
+            self.start_button = "X"
+            self.discard_button = "Y"
+            self.abort_button = "left_menu"
+            self.start_label = "左手 X"
+            self.discard_label = "左手 Y"
+            self.abort_label = "左手 menu"
+        else:
+            self.start_button = "A"
+            self.discard_button = "B"
+            self.abort_button = "right_menu"
+            self.start_label = "右手 A"
+            self.discard_label = "右手 B"
+            self.abort_label = "右手 menu"
+        self._prev: dict[str, bool] = {}
+
+    def observe(self, sample: dict[str, Any]) -> set[str]:
+        """Return the control-button names that just went released->pressed."""
+        buttons = sample.get("buttons") or {}
+        edges: set[str] = set()
+        for name in (self.start_button, self.discard_button, self.abort_button):
+            pressed = bool(buttons.get(name, False))
+            previous = self._prev.get(name)
+            if previous is None:
+                # First sighting only sets the baseline; no event.
+                self._prev[name] = pressed
                 continue
-            if readable:
-                try:
-                    os.read(fd, 1)
-                except OSError:
-                    return "abort"
-                return "key"
-            if not guard():
-                return "lost"
-        return "abort"
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, original)
+            if pressed and not previous:
+                edges.add(name)
+            self._prev[name] = pressed
+        return edges
+
+
+class SegmentControl:
+    """Space ends the segment; two deliberate ``d`` presses discard it.
+
+    A short cooldown after the segment starts swallows the key-repeat bytes of
+    a held space, and the discard confirmation requires a deliberate gap so a
+    held ``d`` cannot confirm itself.
+    """
+
+    KEY_COOLDOWN_S = 0.4
+    DISCARD_CONFIRM_S = 3.0
+    DISCARD_MIN_GAP_S = 0.25
+
+    def __init__(
+        self,
+        stop_event: threading.Event,
+        keys: KeyReader | None,
+        controller: ControllerControl | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.stop_event = stop_event
+        self.keys = keys
+        self.controller = controller
+        self.clock = clock
+        self.discard_requested = False
+        self.discard_armed_at: float | None = None
+        self.ignore_until = 0.0
+
+    def start(self) -> None:
+        """Enter recording: drain buffered keys and start the cooldown."""
+        now = self.clock()
+        if self.keys is not None:
+            self.keys.flush()
+        self.ignore_until = now + self.KEY_COOLDOWN_S
+        self.discard_requested = False
+        self.discard_armed_at = None
+
+    def poll(self) -> None:
+        if self.keys is None:
+            return
+        while True:
+            key = self.keys.read(0.0)
+            if key is None:
+                return
+            if key == b"":
+                STOP_EVENT.set()
+                return
+            now = self.clock()
+            if now < self.ignore_until:
+                continue
+            if key in (b" ", b"\r", b"\n"):
+                self.stop_event.set()
+                return
+            if key in (b"d", b"D"):
+                self._press_discard(now)
+
+    def observe(self, sample: dict[str, Any]) -> None:
+        """Feed one Quest sample; route control-button edges into the same
+        actions as the keyboard (start/stop, discard, abort)."""
+        if self.controller is None:
+            return
+        for name in self.controller.observe(sample):
+            if name == self.controller.abort_button:
+                STOP_EVENT.set()
+                self.stop_event.set()
+            elif name == self.controller.start_button:
+                self.stop_event.set()
+            elif name == self.controller.discard_button:
+                self._press_discard(self.clock())
+
+    def _press_discard(self, now: float) -> None:
+        armed = self.discard_armed_at
+        if armed is None:
+            self.discard_armed_at = now
+            log("本段作废确认：再按一次作废键；按开始/结束键则正常结束")
+            return
+        gap = now - armed
+        if gap < self.DISCARD_MIN_GAP_S:
+            return
+        if gap <= self.DISCARD_CONFIRM_S:
+            self.discard_armed_at = None
+            self.discard_requested = True
+            self.stop_event.set()
+            log("本段作废：停止写入并删除本段目录")
+            return
+        self.discard_armed_at = now
+        log("本段作废确认已超时，重新按作废键开始确认")
 
 
 @dataclass
-class StartInfo:
-    """Everything the recording session needs to know about the key start."""
+class StandbyInfo:
+    """What the standby gate hands to one segment's recording phase."""
 
-    started_at: datetime
-    started_unix_ns: int
-    started_monotonic_ns: int
+    key_at: datetime
+    key_unix_ns: int
+    key_monotonic_ns: int
     ready_wait_s: float
     key_wait_s: float
     auto_start: bool
@@ -725,21 +915,18 @@ class StartInfo:
     hand_discarded: int
     quest_min_sequence: int | None
     pose_watch: SelectedPoseWatch
-    camera_first_frame_s: dict[str, float]
-    camera_pre_roll_s: dict[str, float]
 
 
 class StartGate:
-    """Standby gate: wait for real data, start cameras, then wait for a key.
+    """Standby gate: wait for live sources, then wait for the operator's key.
 
-    The gate never creates ``data.h5`` and never writes a row. It drains the
-    Quest stream and the glove queue so they cannot overflow while the operator
-    gets ready, and it starts the cameras only after the Quest pose and the
-    glove are both live. That ordering keeps the camera pre-roll short (the
-    camera warm-up plus the operator's reaction time, not the headset boot).
-
-    Once ``data.h5`` is created the monitor takes over; the gate has already
-    thrown away every pre-key row.
+    Cameras are deliberately **not** started here any more (2026-12-02, multi
+    segment mode): each segment starts its own cameras after the key, waits
+    for their first frames, and only then creates ``data.h5``. That keeps the
+    camera window covering the glove window without carrying a pre-roll
+    through an arbitrarily long standby. The gate never creates a file and
+    never writes a row; it drains the Quest stream and the glove queue so they
+    cannot overflow while the operator gets ready.
     """
 
     def __init__(
@@ -748,29 +935,27 @@ class StartGate:
         poller: QuestPoller | None,
         quest_stream: TimedStream,
         hand_collector: HandCollector,
-        cameras: Sequence[FfmpegCamera],
-        started_cameras: list[FfmpegCamera],
+        keys: KeyReader | None,
+        controller: ControllerControl | None = None,
     ) -> None:
         self.args = args
         self.poller = poller
         self.quest_stream = quest_stream
         self.hand_collector = hand_collector
-        self.cameras = list(cameras)
-        self.started_cameras = started_cameras
+        self.keys = keys
+        self.controller = controller
+        self.start_pressed = False
         self.pose_watch = SelectedPoseWatch(args.pose_source, args.pose_side)
         self.required_samples = max(1, int(args.quest_ready_samples))
         self.started = time.monotonic()
         self.quest_discarded = 0
         self.hand_discarded = 0
         self.hand_last_monotonic_ns: int | None = None
-        self.cameras_launched = False
-        self.camera_first_at: dict[str, float] = {}
-        self.camera_started_at: dict[str, int] = {}
-        self.camera_progress: dict[str, int] = {}
-        self.camera_last_growth: dict[str, float] = {}
         self.ready_logged = False
         self.ready_at: float | None = None
+        self.segment_index = 1
         self._last_report = 0.0
+        self._hint_shown = False
         #: The poller starts before this gate; its deque may hold up to five
         #: seconds of pre-gate samples. They must not anchor the pose watch,
         #: otherwise a controller that froze before the gate would look fresh.
@@ -792,45 +977,31 @@ class StartGate:
                 for sample in samples:
                     self.quest_discarded += 1
                     self.pose_watch.update(sample.data, now=moment)
+            for sample in samples:
+                self._observe_control(sample.data)
         count, last = drain_hand_frames(self.hand_collector)
         self.hand_discarded += count
         if last is not None:
             self.hand_last_monotonic_ns = int(last["timestamp_monotonic_ns"])
-        self._check_camera_growth(moment)
-        return self.is_ready(moment)
+        return self.sources_ready(moment)
 
-    def _check_camera_growth(self, now: float) -> None:
-        if not self.cameras_launched:
+    def _observe_control(self, sample: dict[str, Any]) -> None:
+        """Feed one drained Quest sample to the control-controller detector."""
+        if self.controller is None:
             return
-        for camera in self.cameras:
-            camera_id = camera.camera_id
-            camera.poll_health()
-            progress = camera.progress_signal()
-            if progress > self.camera_progress.get(camera_id, 0):
-                self.camera_progress[camera_id] = progress
-                self.camera_last_growth[camera_id] = now
-                continue
-            idle_s = now - self.camera_last_growth.get(camera_id, now)
-            if idle_s >= RuntimeMonitor.CAMERA_STALL_S:
-                raise RuntimeError(
-                    f"PXCap {camera_id} 在等待按键期间已 {idle_s:.1f} 秒没有新帧"
-                )
+        for name in self.controller.observe(sample):
+            if name == self.controller.abort_button:
+                STOP_EVENT.set()
+            elif name == self.controller.start_button:
+                self.start_pressed = True
 
     def hand_age_s(self, now: float) -> float | None:
         if self.hand_last_monotonic_ns is None:
             return None
-        return max(
-            0.0,
-            now - self.hand_last_monotonic_ns / 1e9,
-        )
+        return max(0.0, now - self.hand_last_monotonic_ns / 1e9)
 
     def sources_ready(self, now: float | None = None) -> bool:
-        """Quest selected pose + glove are genuinely live (camera-agnostic).
-
-        The cameras are started *after* this turns true, so this predicate must
-        not include them; otherwise the gate would wait for cameras it never
-        starts.
-        """
+        """Quest selected pose + glove are genuinely live (camera-agnostic)."""
         moment = time.monotonic() if now is None else now
         quest_ok = self.poller is None or self.pose_watch.ready(
             required_samples=self.required_samples,
@@ -843,60 +1014,8 @@ class StartGate:
         )
         return bool(quest_ok and glove_ok)
 
-    def cameras_ready(self, now: float | None = None) -> bool:
-        if not self.cameras:
-            return True
-        if not self.cameras_launched:
-            return False
-        if len(self.camera_first_at) != len(self.cameras):
-            return False
-        for camera in self.cameras:
-            camera.poll_health()
-        return True
-
     def is_ready(self, now: float | None = None) -> bool:
-        moment = time.monotonic() if now is None else now
-        return bool(
-            self.sources_ready(moment) and self.cameras_ready(moment)
-        )
-
-    # -- cameras -----------------------------------------------------------
-    def launch_cameras(self) -> bool:
-        if self.cameras_launched or not self.cameras:
-            return True
-        for camera in self.cameras:
-            camera.start()
-            self.started_cameras.append(camera)
-            self.camera_started_at[camera.camera_id] = int(
-                camera.start_monotonic_ns
-            )
-        self.camera_first_at = wait_for_camera_first_frames(
-            self.cameras,
-            self.args.camera_start_timeout,
-        )
-        if not self.camera_first_at:
-            return False
-        self.cameras_launched = True
-        now = time.monotonic()
-        self.camera_progress = {
-            camera.camera_id: camera.progress_signal()
-            for camera in self.cameras
-        }
-        self.camera_last_growth = {
-            camera.camera_id: now for camera in self.cameras
-        }
-        for camera in self.cameras:
-            first = self.camera_first_at[camera.camera_id]
-            start = self.camera_started_at[camera.camera_id] / 1e9
-            log(
-                f"[INFO] PXCap {camera.camera_id} 已出帧："
-                f"启动后 {first - start:.2f} 秒"
-            )
-        # The wait blocked the main thread, so the Quest stream may hold up to
-        # five seconds of samples. Drain it (and the glove queue) before the
-        # readiness check that follows in ``wait``.
-        self.refresh()
-        return True
+        return self.sources_ready(now)
 
     # -- status ------------------------------------------------------------
     def report(self, now: float) -> None:
@@ -925,16 +1044,7 @@ class StartGate:
                 else "，尚未收到帧"
             )
         )
-        if self.cameras:
-            if not self.cameras_launched:
-                parts.append("相机：等 Quest/手套就绪后启动")
-            else:
-                ready_ids = ", ".join(
-                    sorted(self.camera_first_at)
-                ) or "无"
-                parts.append(f"相机：已出帧 {ready_ids}")
-        else:
-            parts.append("相机：未配置")
+        parts.append("相机：按键后启动")
         log("[等待就绪] " + "；".join(parts))
 
     def print_ready(self) -> None:
@@ -957,63 +1067,50 @@ class StartGate:
                 else ""
             )
         )
-        if not self.cameras:
-            log("[就绪] 相机：未配置")
-        else:
-            details = []
-            for camera in self.cameras:
-                first = self.camera_first_at[camera.camera_id]
-                start = self.camera_started_at[camera.camera_id] / 1e9
-                details.append(
-                    f"{camera.camera_id} 首帧 {first - start:.2f} 秒"
-                )
-            log("[就绪] 相机：" + "，".join(details) + "（启动后）")
+        log("[就绪] 相机：按键后启动（等每路首帧约 1–2.5 秒）")
         log("=" * 68)
         if self.args.no_wait:
             log("准备完毕；已按 --no-wait 自动开始采集")
         else:
-            log("准备完毕。按任意键开始采集（Ctrl+C 退出）")
+            start = "空格"
+            abort = "Ctrl+C"
+            if self.controller is not None:
+                start += f" 或 {self.controller.start_label}"
+                abort += f" 或 {self.controller.abort_label}"
+            log(
+                f"准备完毕。按 {start} 开始第 {self.segment_index} 段"
+                f"（{abort} 结束整场）"
+            )
 
     # -- key / finish ------------------------------------------------------
     def discard_pending(self) -> None:
         """Throw away samples that arrived between the last poll and the key."""
         if self.poller is not None:
-            for _sample in self.quest_stream.drain():
+            for sample in self.quest_stream.drain():
                 self.quest_discarded += 1
+                self._observe_control(sample.data)
         count, _last = drain_hand_frames(self.hand_collector)
         self.hand_discarded += count
 
-    def finish(self, auto_start: bool) -> StartInfo:
+    def finish(self, auto_start: bool) -> StandbyInfo:
         self.discard_pending()
-        started_at = datetime.now().astimezone()
-        started_unix_ns = time.time_ns()
-        started_monotonic_ns = time.monotonic_ns()
+        key_at = datetime.now().astimezone()
+        key_unix_ns = time.time_ns()
+        key_monotonic_ns = time.monotonic_ns()
         ready_at = self.ready_at if self.ready_at is not None else (
-            started_monotonic_ns / 1e9
+            key_monotonic_ns / 1e9
         )
-        started_monotonic_s = started_monotonic_ns / 1e9
-        first_frame_s: dict[str, float] = {}
-        pre_roll_s: dict[str, float] = {}
-        for camera in self.cameras:
-            camera_id = camera.camera_id
-            first = self.camera_first_at.get(camera_id)
-            start = self.camera_started_at.get(camera_id)
-            if first is not None and start is not None:
-                first_frame_s[camera_id] = max(0.0, first - start / 1e9)
-                pre_roll_s[camera_id] = max(
-                    0.0, started_monotonic_s - first
-                )
-        return StartInfo(
-            started_at=started_at,
-            started_unix_ns=started_unix_ns,
-            started_monotonic_ns=started_monotonic_ns,
+        return StandbyInfo(
+            key_at=key_at,
+            key_unix_ns=key_unix_ns,
+            key_monotonic_ns=key_monotonic_ns,
             ready_wait_s=(
                 (ready_at - self.started)
                 if self.ready_at is not None
                 else 0.0
             ),
             key_wait_s=(
-                max(0.0, started_monotonic_s - ready_at)
+                max(0.0, key_monotonic_ns / 1e9 - ready_at)
                 if not auto_start
                 else 0.0
             ),
@@ -1024,52 +1121,60 @@ class StartGate:
                 self.poller.samples + 1 if self.poller is not None else None
             ),
             pose_watch=self.pose_watch,
-            camera_first_frame_s=first_frame_s,
-            camera_pre_roll_s=pre_roll_s,
         )
 
-    def wait(self) -> StartInfo | None:
+    def wait(self) -> StandbyInfo | None:
+        if self.segment_index > 1 and self.keys is not None:
+            # Drop the bytes a held/queued space from the previous segment may
+            # have left behind; a fresh press is accepted immediately.
+            self.keys.flush()
         while True:
             if STOP_EVENT.is_set():
                 return None
             now = time.monotonic()
             self.refresh(now)
-            # Cameras are started only after the Quest/glove sources are live.
-            # ``is_ready`` includes the cameras, so it cannot be the trigger for
-            # launching them (that would deadlock: cameras wait for ready, ready
-            # waits for cameras).
-            if (
-                self.cameras
-                and not self.cameras_launched
-                and self.sources_ready(now)
-            ):
-                if not self.launch_cameras():
-                    return None
-                now = time.monotonic()
-                self.refresh(now)
-            ready = self.is_ready(now)
+            ready = self.sources_ready(now)
             if not ready:
                 if self.ready_logged:
                     self.ready_logged = False
                     log("[等待] 就绪状态丢失，撤回“准备完毕”，继续等待 ...")
+                self.start_pressed = False
                 self.report(now)
                 STOP_EVENT.wait(0.02)
                 continue
             if not self.ready_logged:
                 self.ready_logged = True
-                self.ready_at = time.monotonic()
+                self.ready_at = now
                 self.print_ready()
             if self.args.no_wait:
                 return self.finish(auto_start=True)
-            outcome = read_start_key(
-                lambda: self.refresh() if not STOP_EVENT.is_set() else False
-            )
-            if outcome == "key":
+            if self.start_pressed:
+                self.start_pressed = False
                 return self.finish(auto_start=False)
-            if outcome == "abort":
+            if self.keys is None:
+                # Controller-only run (no TTY, or the keyboard reader was not
+                # opened): keep the loop interruptible and re-check the gate.
+                STOP_EVENT.wait(KEY_POLL_S)
+                continue
+            key = self.keys.read(KEY_POLL_S)
+            if key is None:
+                if not self.refresh():
+                    self.ready_logged = False
+                    log("[等待] 按键前就绪状态丢失，撤回“准备完毕”，继续等待 ...")
+                continue
+            if key == b"":
+                STOP_EVENT.set()
                 return None
-            self.ready_logged = False
-            log("[等待] 按键前就绪状态丢失，撤回“准备完毕”，继续等待 ...")
+            if key in (b" ", b"\r", b"\n"):
+                return self.finish(auto_start=False)
+            if not self._hint_shown:
+                self._hint_shown = True
+                start = "空格"
+                abort = "Ctrl+C"
+                if self.controller is not None:
+                    start += f" 或 {self.controller.start_label}"
+                    abort += f" 或 {self.controller.abort_label}"
+                log(f"请按 {start} 开始本段（{abort} 结束整场）")
 
 
 def quest_sample_is_valid(sample: dict[str, Any]) -> bool:
@@ -1932,8 +2037,8 @@ class QuestPoller(threading.Thread):
                 # host_monotonic_ns) around the call, then enqueues.
                 sequence = self.samples + 1
                 # Count *before* the SDK call. The start gate reads this counter
-                # as the pre-key boundary: a sample whose collection began before
-                # the key is then below the gate's floor even if it is pushed
+                # as the pre-segment boundary: a sample whose collection began
+                # before the key is then below the gate's floor even if pushed
                 # after the gate's final drain.
                 self.samples = sequence
                 # Host receive time: read before and after the getter bundle and
@@ -2017,8 +2122,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-wait",
         action="store_true",
         help=(
-            "就绪后不等待按键，立即开始采集；用于非 TTY/自动化。"
-            "不加它时，stdin 不是终端会直接报错"
+            "就绪后不等待按键，自动开始且只采一段；用于非 TTY/自动化。"
+            "有 Quest 手柄控制时，非 TTY 也能跑交互多段"
         ),
     )
     parser.add_argument(
@@ -2043,10 +2148,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="当前单只 PXCap 的手别，默认 right；决定相机命名和 Quest 默认手别",
     )
     parser.add_argument(
+        "--control-side",
+        choices=CONTROL_SIDE_CHOICES,
+        default="auto",
+        help=(
+            "用哪只手柄按键控制开始/结束/作废/中止；auto = 未被选为位姿源的"
+            "那只手柄（--pose-side 的对侧，head 源回退左手）。--no-quest 时无效"
+        ),
+    )
+    parser.add_argument(
         "--duration",
         type=float,
         default=0.0,
-        help="采集秒数；0 表示运行到 Ctrl+C，默认 0",
+        help=(
+            "每段最长采集秒数；到点自动结束本段并回到待机，"
+            "0 表示由空格结束本段（Ctrl+C 结束整场），默认 0"
+        ),
     )
     parser.add_argument(
         "--no-cameras",
@@ -2116,7 +2233,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        help="输出目录；默认 <Paxini-Cap>/Recordings/data_<日期>_<序号>",
+        help=(
+            "单段（--no-wait）的输出目录；默认 "
+            "<Paxini-Cap>/Recordings/data_<日期>_<序号>。"
+            "交互多段模式按段自动编号，不接受此参数"
+        ),
     )
     parser.add_argument(
         "--omit-distribution",
@@ -2250,6 +2371,11 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--adb-port 必须在 1..65535 范围内")
     if args.no_quest and args.start_pc_service:
         parser.error("--no-quest 与 --start-pc-service 不能同时使用")
+    if args.output_dir and not args.no_wait:
+        parser.error(
+            "交互多段模式按段自动编号，不支持 --output-dir；"
+            "请去掉 --output-dir，或用 --no-wait 只采一段"
+        )
     if args.no_quest and args.quest_wireless:
         parser.error("--no-quest 与 --quest-wireless 不能同时使用")
     if args.skip_adb and args.quest_wireless:
@@ -2263,6 +2389,26 @@ def resolve_pose_side(cap_side: str, requested_pose_side: str) -> str:
     if requested_pose_side in HAND_SIDES:
         return requested_pose_side
     raise ValueError(f"未知 pose side：{requested_pose_side!r}")
+
+
+def resolve_control_side(
+    pose_source: str,
+    pose_side: str,
+    requested: str,
+) -> str:
+    """Pick the controller that controls start/stop/discard/abort.
+
+    ``auto`` means the controller whose pose is *not* the selected pose: the
+    opposite of ``pose_side``. ``pose_source=head`` has no pose side, so ``auto``
+    falls back to the left controller.
+    """
+    if requested in HAND_SIDES:
+        return requested
+    if requested != "auto":
+        raise ValueError(f"未知 control side：{requested!r}")
+    if pose_source == "head":
+        return "left"
+    return "left" if pose_side == "right" else "right"
 
 
 def make_output_dir(argument: str | None) -> Path:
@@ -2329,9 +2475,9 @@ def write_startup_failure(
     Since 2026-11-27 a startup failure no longer leaves a numbered
     ``data_<date>_<n>`` directory behind: the JSON and each camera's ffmpeg log
     are copied to ``<output-dir-parent>/_startup_failures/<timestamp>_<reason>/``
-    (default ``Recordings/_startup_failures/``), and the camera pre-roll mkv
-    (if any) is not kept. The caller removes the abandoned output directory
-    after this function returns.
+    (default ``Recordings/_startup_failures/``), and the camera mkv (if any)
+    is not kept. The caller removes the abandoned output directory after this
+    function returns.
     """
     failure_dir.mkdir(parents=True, exist_ok=True)
     camera_log_dir = failure_dir / "cameras"
@@ -2358,7 +2504,7 @@ def write_startup_failure(
             "command": command,
             "command_text": shlex.join(command) if command is not None else None,
             "command_error": command_error,
-            # The pre-roll mkv is deliberately deleted with the abandoned
+            # The camera mkv is deliberately deleted with the abandoned
             # output dir; only the command and ffmpeg log are diagnostics.
             "video": None,
             "video_source": str(camera.video_path),
@@ -2908,6 +3054,8 @@ def pump_and_record(
     view: Any | None = None,
     monitor: RuntimeMonitor | None = None,
     quest_min_sequence: int | None = None,
+    segment_stop: threading.Event | None = None,
+    control: SegmentControl | None = None,
 ) -> None:
     """Move both queues into the HDF5, each on its own row axis.
 
@@ -2915,6 +3063,13 @@ def pump_and_record(
     returns, so the glove can be stopped before the tail is drained. ``final``
     runs after ``stop_collection()`` and keeps going until the queues are empty
     (1 s safety net), which is what keeps the last frames on disk.
+
+    Multi-segment mode passes ``segment_stop`` and ``control``: the deadline
+    ends only the current segment, the space key ends it, and two deliberate
+    ``d`` presses request a discard. ``STOP_EVENT`` remains the *session* stop
+    (Ctrl+C / source abort); the caller finalises the current segment either
+    way. Without ``segment_stop`` the deadline keeps the historical meaning
+    (end the session), which is what the selftest exercises.
 
     ``monitor`` runs the health checks on the same tick as the data, so a source
     that is still coming up never blocks the rows already flowing. It stops the
@@ -2925,13 +3080,24 @@ def pump_and_record(
     stop_drain_deadline: float | None = None
     while True:
         if deadline is not None and time.monotonic() >= deadline:
-            STOP_EVENT.set()
+            if segment_stop is not None:
+                segment_stop.set()
+            else:
+                STOP_EVENT.set()
+        if control is not None:
+            control.poll()
+        if segment_stop is not None and segment_stop.is_set():
+            break
 
         # Drain Quest *before* the monitor's T3 check. The main thread can be
         # blocked for a while (HDF5 batch, live view); if the check ran first it
         # would see the pre-block pose and abort on a stale age even though the
         # newly queued samples prove the pose is alive.
         for sample in quest_stream.drain():
+            if control is not None:
+                # Route the unused controller's button edges (start/stop,
+                # discard, abort) into the same stop event as the keyboard.
+                control.observe(sample.data)
             sequence = int(sample.data.get("sequence") or 0)
             if (
                 quest_min_sequence is not None
@@ -3018,12 +3184,1026 @@ def environment_info(ffmpeg: str | None) -> dict[str, Any]:
     return info
 
 
-class StartAborted(RuntimeError):
-    """The user cancelled the standby gate; no ``data.h5`` was created."""
+@dataclass
+class SessionContext:
+    args: argparse.Namespace
+    poller: QuestPoller | None
+    quest_stream: TimedStream
+    hand_collector: HandCollector
+    reader: XrtReader | None
+    quest_setup: Any | None
+    hand_port: str
+    camera_devices: dict[str, str]
+    camera_ids: tuple[str, ...]
+    slot_by_camera: dict[str, str]
+    ffmpeg: str | None
+    pose_side_requested: str
+    session_started_at: datetime
+    run_id: str
+    keys: KeyReader | None
+    controller: ControllerControl | None = None
+    control_side: str | None = None
+    live_view: Any | None = None
+    active_cameras: list[FfmpegCamera] = field(default_factory=list)
+
+
+@dataclass
+class SegmentResult:
+    index: int
+    output_dir: Path | None = None
+    started: bool = False
+    recorded: bool = False
+    discarded: bool = False
+    hand_stopped: bool = False
+    stop_session: bool = False
+    failure_artifact: bool = False
+    exit_code: int = 0
+    error: Exception | None = None
+    summary: dict[str, Any] | None = None
+
+
+class SegmentStartupError(RuntimeError):
+    """A segment could not start; the caller writes a failure artifact."""
+
+
+class _SegmentCancelled(RuntimeError):
+    """Ctrl+C arrived before the segment created data.h5."""
+
+
+def stop_cameras(cameras: Sequence[FfmpegCamera]) -> None:
+    for camera in cameras:
+        log(f"[INFO] 停止 PXCap {camera.camera_id} 摄像头 ...")
+        call_with_timeout(
+            f"停止 PXCap {camera.camera_id} 摄像头",
+            camera.stop,
+            6.0,
+        )
+
+
+def write_segment_failure(
+    ctx: SessionContext,
+    output_dir: Path,
+    error: Exception,
+    started_at: datetime,
+    cameras: Sequence[FfmpegCamera],
+) -> bool:
+    """Write diagnostics outside the abandoned segment dir, then let the caller remove it."""
+    try:
+        failure_root = output_dir.parent / "_startup_failures"
+        stamp = started_at.strftime("%Y%m%d_%H%M%S")
+        label = startup_failure_label(error)
+        base = failure_root / f"{stamp}_{label}"
+        failure_dir = base
+        suffix = 2
+        while failure_dir.exists():
+            failure_dir = base.with_name(f"{base.name}_{suffix}")
+            suffix += 1
+        path = write_startup_failure(
+            failure_dir,
+            error,
+            started_at=started_at,
+            cap_side=ctx.args.cap_side,
+            pose_source=ctx.args.pose_source,
+            pose_side=ctx.args.pose_side,
+            pose_side_requested=ctx.pose_side_requested,
+            hand_port=ctx.hand_port,
+            camera_devices=ctx.camera_devices,
+            cameras=cameras,
+            ffmpeg=ctx.ffmpeg,
+        )
+        log(
+            f"[INFO] 启动失败诊断：{path}"
+            "（本段 data_* 目录已清理，预录视频不保留）"
+        )
+        return True
+    except Exception as exc:  # diagnostics must never mask the real failure
+        warn(f"写启动失败诊断失败：{exc}")
+        return False
+
+
+def create_segment_cameras(
+    ctx: SessionContext,
+    output_dir: Path,
+) -> tuple[list[FfmpegCamera], dict[str, float], dict[str, str]]:
+    """Create, open and start this segment's cameras, then await first frames."""
+    args = ctx.args
+    camera_dir = output_dir / "cameras"
+    cameras = [
+        FfmpegCamera(
+            camera_id,
+            ctx.camera_devices[ctx.slot_by_camera[camera_id]],
+            camera_dir,
+            args.camera_width,
+            args.camera_height,
+            args.camera_fps,
+            args.video_codec,
+            ctx.ffmpeg or "",
+            preview_fps=args.view_video_fps if args.view else 0.0,
+            preview_width=args.view_video_width,
+        )
+        for camera_id in ctx.camera_ids
+    ]
+    errors: dict[str, str] = {}
+    for camera in cameras:
+        try:
+            camera.open()
+        except Exception as exc:
+            errors[camera.camera_id] = str(exc)
+            error(f"PXCap {camera.camera_id} 摄像头打开失败：{exc}")
+    if errors:
+        raise SegmentStartupError(
+            "摄像头打开失败，本次配置要求全部在录："
+            + "；".join(f"{key}: {value}" for key, value in errors.items())
+            + "（只录一路请用 --camera-mode cam0 / cam1）"
+        )
+    for camera in cameras:
+        try:
+            camera.start()
+        except Exception as exc:
+            errors[camera.camera_id] = str(exc)
+            error(f"PXCap {camera.camera_id} 摄像头启动失败：{exc}")
+    if errors:
+        raise SegmentStartupError(
+            "摄像头启动失败，本次配置要求全部在录："
+            + "；".join(f"{key}: {value}" for key, value in errors.items())
+        )
+    try:
+        first_at = wait_for_camera_first_frames(
+            cameras, args.camera_start_timeout
+        )
+    except RuntimeError as exc:
+        raise SegmentStartupError(str(exc)) from exc
+    if cameras and not first_at:
+        if STOP_EVENT.is_set():
+            raise _SegmentCancelled()
+        raise SegmentStartupError("摄像头启动未完成：没有等到首帧")
+    return cameras, first_at, errors
+
+
+def prime_startup_buffers(
+    ctx: SessionContext,
+) -> tuple[int, int, int | None]:
+    """Drop standby/warm-up rows, then place the Quest floor before segment start.
+
+    The glove queue is emptied after the cameras' first frames: those frames
+    belong to the camera warm-up, and writing them would put glove rows before
+    the camera window. For Quest we drain the warm-up samples and then wait for
+    one fresh sample; the pump writes it first, so the Quest valid window starts
+    at or before the first camera grid point (avoids a one-tick Align trim).
+    """
+    hand_startup, _last = drain_hand_frames(ctx.hand_collector)
+    quest_startup = 0
+    quest_min_sequence: int | None = None
+    controller = ctx.controller
+
+    def observe_abort(sample: dict[str, Any]) -> None:
+        if controller is None:
+            return
+        if controller.abort_button in controller.observe(sample):
+            STOP_EVENT.set()
+
+    if ctx.poller is not None:
+        # Read the counter *before* draining: a poll that started before this
+        # point but is pushed just after the drain is still an old sample and
+        # must stay below the floor.
+        base = ctx.poller.samples
+        drained = ctx.quest_stream.drain()
+        quest_startup = len(drained)
+        for sample in drained:
+            observe_abort(sample.data)
+        deadline = time.monotonic() + QUEST_PRIME_TIMEOUT_S
+        latest = ctx.quest_stream.latest()
+        while (
+            (
+                latest is None
+                or int(latest.data.get("sequence") or 0) <= base
+            )
+            and not STOP_EVENT.is_set()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.002)
+            latest = ctx.quest_stream.latest()
+            if latest is not None:
+                observe_abort(latest.data)
+        if (
+            (
+                latest is None
+                or int(latest.data.get("sequence") or 0) <= base
+            )
+            and not STOP_EVENT.is_set()
+        ):
+            warn(
+                "相机预热后 1 秒内没有新的 Quest 样本；"
+                "对齐时可能少 1 个段首网格点"
+            )
+        quest_min_sequence = base + 1
+    return hand_startup, quest_startup, quest_min_sequence
+
+
+def drain_queued(
+    recorder: Hdf5Recorder,
+    hand_collector: HandCollector,
+    quest_stream: TimedStream,
+    quest_min_sequence: int | None,
+    controller: ControllerControl | None = None,
+) -> int:
+    """Write only the rows that are already queued at the segment boundary."""
+    def write_quests() -> None:
+        for sample in quest_stream.drain():
+            if controller is not None:
+                if controller.abort_button in controller.observe(sample.data):
+                    STOP_EVENT.set()
+            sequence = int(sample.data.get("sequence") or 0)
+            if (
+                quest_min_sequence is not None
+                and sequence < quest_min_sequence
+            ):
+                continue
+            recorder.write_quest(
+                quest_sample_to_row(
+                    sample.data,
+                    recorder.pose_source,
+                    recorder.pose_side,
+                    recorder.joint_capacity,
+                )
+            )
+
+    write_quests()
+    written = 0
+    while True:
+        try:
+            hand = hand_collector.frames.get_nowait()
+        except queue.Empty:
+            break
+        recorder.write_cap(hand)
+        written += 1
+    write_quests()
+    return written
+
+
+def open_live_view(ctx: SessionContext) -> Any | None:
+    args = ctx.args
+    try:
+        from live_view import default_view_mode
+
+        title = f"PXCap III 实时 · {ctx.run_id}"
+        view_mode = (
+            args.view_mode if args.view_mode != "auto" else default_view_mode()
+        )
+        preview_ids = tuple(ctx.camera_ids)
+        if view_mode == "html":
+            from live_view import HtmlLiveView
+
+            view = HtmlLiveView(
+                CAP_SLOTS,
+                fps=args.view_video_fps,
+                title=title,
+                camera_ids=preview_ids,
+            )
+            log(f"[INFO] 实时视图（浏览器版）：{view.url}")
+        else:
+            from live_view import LiveView
+
+            view = LiveView(
+                CAP_SLOTS,
+                fps=args.view_fps,
+                title=title,
+                camera_ids=preview_ids,
+            )
+            log(
+                "[INFO] 实时视图已在独立进程打开"
+                "（关窗或按 q 只关视图，录制继续）"
+            )
+        return view
+    except Exception as exc:
+        warn(f"实时视图打不开：{exc}；采集继续，可以用 --html 事后回放")
+        return None
+
+
+def finalize_segment(
+    ctx: SessionContext,
+    *,
+    index: int,
+    output_dir: Path,
+    standby: StandbyInfo,
+    started_at: datetime,
+    started_unix_ns: int,
+    started_monotonic_ns: int,
+    hand_startup_discarded: int,
+    quest_startup_discarded: int,
+    quest_min_sequence: int | None,
+    cameras: Sequence[FfmpegCamera],
+    camera_first_at: dict[str, float],
+    camera_errors: dict[str, str],
+    recorder: Hdf5Recorder,
+    monitor: RuntimeMonitor,
+    session_stop: bool,
+) -> tuple[dict[str, Any] | None, Exception | None, int, bool]:
+    """Finalise one segment: stop sources, probe cameras, write manifest."""
+    args = ctx.args
+    camera_videos: dict[str, Any] = {}
+    segment_error: Exception | None = None
+    exit_code = 0
+    hand_stopped = False
+
+    # The final drain must happen before the cameras stop: the last rows then
+    # still have a camera frame covering them.
+    if session_stop:
+        log("[INFO] 停止 PXCap 连续采集 ...")
+        hand_stopped, _ = call_with_timeout(
+            "停止 PXCap 连续采集",
+            ctx.hand_collector.stop,
+            2.5,
+        )
+        pump_and_record(
+            recorder,
+            ctx.hand_collector,
+            ctx.quest_stream,
+            started_monotonic_ns,
+            final=True,
+            view=ctx.live_view,
+            quest_min_sequence=quest_min_sequence,
+        )
+    else:
+        drain_queued(
+            recorder,
+            ctx.hand_collector,
+            ctx.quest_stream,
+            quest_min_sequence,
+            controller=ctx.controller,
+        )
+
+    # A small camera tail keeps the camera window past the last row, so a
+    # non-zero downstream camera delay cannot trim the final grid points.
+    if cameras:
+        time.sleep(CAMERA_TAIL_S)
+    stop_cameras(cameras)
+    ctx.active_cameras = []
+    for camera in cameras:
+        if camera.failure is not None:
+            camera_errors.setdefault(
+                camera.camera_id, str(camera.failure)
+            )
+            if segment_error is None:
+                segment_error = RuntimeError(
+                    f"PXCap {camera.camera_id} 摄像头失败：{camera.failure}"
+                )
+
+    for camera in cameras:
+        try:
+            video = camera.probe()
+        except RuntimeError as exc:
+            camera_errors.setdefault(camera.camera_id, str(exc))
+            error(str(exc))
+            if segment_error is None:
+                segment_error = exc
+            exit_code = 2
+            continue
+        try:
+            info = recorder.write_camera_timestamps(
+                camera.camera_id,
+                video.timestamps_ns,
+                monotonic_ns=video.timestamps_monotonic_ns,
+            )
+        except RuntimeError as exc:
+            camera_errors.setdefault(camera.camera_id, str(exc))
+            error(str(exc))
+            if segment_error is None:
+                segment_error = exc
+            exit_code = 2
+            continue
+        log(
+            f"[INFO] PXCap {camera.camera_id} 视频帧：{info['frames']}，"
+            f"实际 {video.actual_fps:.1f} fps"
+        )
+        camera_videos[camera.camera_id] = (video, info)
+
+    # Flush pending rows before the coarse Quest checks: ``quest_rows`` only
+    # counts flushed batches, so a short segment with <FLUSH_ROWS Quest samples
+    # would otherwise be reported as "no Quest rows" and then be written anyway
+    # by the manifest flush.
+    verify = recorder.verify_rows()
+    cap_window = recorder.cap_window_unix_ns()
+    if cap_window is not None:
+        cap_first, cap_last = cap_window
+        for camera_id, entry in camera_videos.items():
+            video, info = entry
+            first = info["first_timestamp_unix_ns"]
+            if first is None:
+                continue
+            gap_s = (first - cap_first) / 1e9
+            if gap_s > SESSION_START_TOLERANCE_S:
+                warn(
+                    f"{camera_id} 首帧比手套首帧晚 {gap_s:+.1f} 秒，"
+                    "相机没覆盖到本段开头（仅提示，文件里不做对齐）"
+                )
+            elif -gap_s > CAMERA_PRE_ROLL_WARN_S:
+                warn(
+                    f"{camera_id} 预录 {-gap_s:.1f} 秒，"
+                    f"超过预期上限 {CAMERA_PRE_ROLL_WARN_S:g} 秒"
+                )
+        # Quest rows start at the primed sample, i.e. at or just before the
+        # first glove row. Keep the same coarse checks as before.
+        if not args.no_quest and recorder.quest_rows == 0:
+            warn("本段没有采到任何 Quest 样本（quest 组为 0 行）")
+        if (
+            not args.no_quest
+            and recorder.quest_rows > 0
+            and recorder.quest_valid_rows == 0
+            and segment_error is None
+        ):
+            reason = (
+                "Quest 样本全部无效（sdk_timestamp_ns 全为 -1、tracked 全为 false）；"
+                "戴上并解锁头显、让 APK 保持前台并开启 Tracking/Send 后重采"
+            )
+            error(reason)
+            segment_error = RuntimeError(reason)
+            exit_code = 2
+
+    if verify["row_mismatch"]:
+        error(
+            "HDF5 行数自检失败："
+            + ", ".join(
+                f"{item['dataset']}={item['rows']}"
+                f"(应为 {item['expected']})"
+                for item in verify["row_mismatch"]
+            )
+        )
+        if segment_error is None:
+            segment_error = RuntimeError("HDF5 行数自检失败")
+        exit_code = 2
+
+    if ABORT_REASON is not None and segment_error is None:
+        segment_error = RuntimeError(ABORT_REASON)
+        exit_code = 2
+
+    actual_hand_rate = recorder.capture_rate_hz
+    hand_window = recorder.cap_window_unix_ns()
+    hand_mono_window = recorder.cap_window_monotonic_ns()
+    quest_sdk_window = recorder.quest_window_sdk_ns()
+    quest_host_window = recorder.quest_window_host_unix_ns()
+    quest_host_mono_window = recorder.quest_window_host_monotonic_ns()
+    camera_first_frame = monitor.first_frame_s if monitor is not None else {}
+    cap_first = cap_window[0] if cap_window is not None else None
+    camera_metadata: dict[str, Any] = {}
+    for camera_id in ctx.camera_ids:
+        entry: dict[str, Any] = {
+            "device": ctx.camera_devices.get(ctx.slot_by_camera[camera_id]),
+            "backend": "linux",
+            "file": f"cameras/{camera_id}.mkv",
+            "requested_width": args.camera_width,
+            "requested_height": args.camera_height,
+            "requested_fps": args.camera_fps,
+            "codec": args.video_codec,
+            "error": camera_errors.get(camera_id),
+            "first_frame_s": camera_first_frame.get(camera_id),
+        }
+        video_entry = camera_videos.get(camera_id)
+        if isinstance(video_entry, tuple):
+            video, info = video_entry
+            entry.update(
+                {
+                    "frames": info["frames"],
+                    "width": video.width,
+                    "height": video.height,
+                    "avg_fps": video.avg_fps,
+                    "actual_fps": video.actual_fps,
+                    "duration_s": video.duration_s,
+                    "first_timestamp_unix_ns": (
+                        info["first_timestamp_unix_ns"]
+                    ),
+                    "last_timestamp_unix_ns": (
+                        info["last_timestamp_unix_ns"]
+                    ),
+                    "duplicate_timestamps": info.get(
+                        "duplicate_timestamps", 0
+                    ),
+                    "monotonic_available": info.get(
+                        "monotonic_available", False
+                    ),
+                    "first_timestamp_monotonic_ns": info.get(
+                        "first_timestamp_monotonic_ns"
+                    ),
+                    "last_timestamp_monotonic_ns": info.get(
+                        "last_timestamp_monotonic_ns"
+                    ),
+                }
+            )
+            first_unix = info.get("first_timestamp_unix_ns")
+            entry["pre_roll_s"] = (
+                round((started_unix_ns - int(first_unix)) / 1e9, 3)
+                if first_unix is not None and int(first_unix) < started_unix_ns
+                else 0.0
+            )
+        camera_metadata[camera_id] = entry
+
+    metadata = {
+        "hand": {
+            "port": ctx.hand_port,
+            "side": args.cap_side,
+            "pose_side_requested": ctx.pose_side_requested,
+            "target_rate_hz": args.hand_rate,
+            "actual_rate_hz": actual_hand_rate,
+            "sdk_version": ctx.hand_collector.sdk_version,
+            "controller_version": ctx.hand_collector.controller_version,
+            "sensor_versions": ctx.hand_collector.sensor_versions,
+            "sn": ctx.hand_collector.sn,
+            "fault": ctx.hand_collector.fault,
+            "fault_error": ctx.hand_collector.fault_error,
+            "info_errors": ctx.hand_collector.info_errors,
+            "snapshot_errors": ctx.hand_collector.snapshot_errors,
+            "queue_overflows": ctx.hand_collector.queue_overflows,
+            "callback_calls": ctx.hand_collector.callback_count,
+            "callback_mean_ms": ctx.hand_collector.callback_mean_ms,
+            "callback_max_ms": ctx.hand_collector.callback_max_ms,
+            "distribution_included": not args.omit_distribution,
+            "standby_frames_discarded": standby.hand_discarded,
+            "startup_frames_discarded": hand_startup_discarded,
+            "first_timestamp_unix_ns": (
+                hand_window[0] if hand_window else None
+            ),
+            "last_timestamp_unix_ns": (
+                hand_window[1] if hand_window else None
+            ),
+            "first_timestamp_monotonic_ns": (
+                hand_mono_window[0] if hand_mono_window else None
+            ),
+            "last_timestamp_monotonic_ns": (
+                hand_mono_window[1] if hand_mono_window else None
+            ),
+        },
+        "quest": {
+            "enabled": not args.no_quest and ctx.poller is not None,
+            "timestamp_source": "sdk_provided + host_receive",
+            "errors": (
+                dict(ctx.reader.errors) if ctx.reader is not None else {}
+            ),
+            "timestamp_fields": [
+                "sdk_timestamp_ns",
+                "body_timestamp_ns",
+                "motion_timestamp_ns",
+                "body_joints_timestamp_ns",
+            ],
+            "host_receive_fields": [
+                "host_unix_ns",
+                "host_monotonic_ns",
+            ],
+            "error": (
+                str(ctx.poller.failure)
+                if ctx.poller is not None and ctx.poller.failure is not None
+                else None
+            ),
+            "rows": recorder.quest_rows,
+            "valid_rows": recorder.quest_valid_rows,
+            "first_sequence": recorder.first_quest_sequence,
+            "last_sequence": recorder.last_quest_sequence,
+            "standby_samples_discarded": standby.quest_discarded,
+            "startup_samples_discarded": quest_startup_discarded,
+            "selected_pose": {
+                "source": args.pose_source,
+                "side": (
+                    None
+                    if args.pose_source == "head"
+                    else args.pose_side
+                ),
+                "required_consecutive_samples": args.quest_ready_samples,
+                "stale_warn_s": QUEST_POSE_STALE_WARN_S,
+                "standby_changes": standby.pose_watch.changes,
+                "runtime_samples": (
+                    monitor.pose_watch.samples
+                    if monitor is not None and monitor.pose_watch is not None
+                    else 0
+                ),
+                "runtime_valid_samples": (
+                    monitor.pose_watch.valid_samples
+                    if monitor is not None and monitor.pose_watch is not None
+                    else 0
+                ),
+                "runtime_changes": (
+                    monitor.pose_watch.changes
+                    if monitor is not None and monitor.pose_watch is not None
+                    else 0
+                ),
+                "stale_max_s": (
+                    round(monitor.pose_stale_max_s, 3)
+                    if monitor is not None
+                    else 0.0
+                ),
+                "stale_warnings": (
+                    monitor.pose_stale_warnings if monitor is not None else 0
+                ),
+            },
+            "samples_dropped": ctx.quest_stream.dropped,
+            "setup_adb_skipped": args.skip_adb,
+            "apk_package": args.package,
+            "adb_serial": (
+                ctx.quest_setup.serial if ctx.quest_setup is not None else None
+            ),
+            "adb_wireless": (
+                ctx.quest_setup.wireless
+                if ctx.quest_setup is not None
+                else None
+            ),
+            "poller_alive": (
+                ctx.poller is not None and ctx.poller.failure is None
+            ),
+            "first_sdk_timestamp_ns": (
+                quest_sdk_window[0] if quest_sdk_window else None
+            ),
+            "last_sdk_timestamp_ns": (
+                quest_sdk_window[1] if quest_sdk_window else None
+            ),
+            "first_host_unix_ns": (
+                quest_host_window[0] if quest_host_window else None
+            ),
+            "last_host_unix_ns": (
+                quest_host_window[1] if quest_host_window else None
+            ),
+            "first_host_monotonic_ns": (
+                quest_host_mono_window[0]
+                if quest_host_mono_window
+                else None
+            ),
+            "last_host_monotonic_ns": (
+                quest_host_mono_window[1]
+                if quest_host_mono_window
+                else None
+            ),
+            "poll_rate_hz": args.quest_rate,
+            "polls": ctx.poller.samples if ctx.poller is not None else 0,
+            "poller_overruns": (
+                ctx.poller.overruns if ctx.poller is not None else 0
+            ),
+        },
+        "cameras": {
+            "enabled": bool(ctx.camera_ids),
+            "backend": "linux",
+            "timestamp_clock": "host_unix_ns",
+            "mode": (
+                "none"
+                if not ctx.camera_ids
+                else "both"
+                if len(ctx.camera_ids) == 2
+                else ctx.camera_ids[0].split("_")[-1]
+            ),
+            "cap_side": args.cap_side,
+            "slots": [ctx.slot_by_camera[cid] for cid in ctx.camera_ids],
+            "camera_ids": list(ctx.camera_ids),
+            "first_frame_s": camera_first_frame,
+            "per_camera": camera_metadata,
+        },
+        "runtime": {
+            "abort_reason": ABORT_REASON,
+            "configured_sources": (
+                ["glove"]
+                + (["camera"] if ctx.camera_ids else [])
+                + ([] if args.no_quest else ["quest"])
+            ),
+            "camera_frame_check_hz": 1.0 / RuntimeMonitor.FRAME_CHECK_S,
+            "camera_stall_limit_s": RuntimeMonitor.CAMERA_STALL_S,
+            "glove_stall_limit_s": RuntimeMonitor.GLOVE_STALL_S,
+            "quest_valid_grace_s": RuntimeMonitor.QUEST_VALID_GRACE_S,
+            "quest_valid_stall_limit_s": RuntimeMonitor.QUEST_VALID_STALL_S,
+            "quest_pose_stale_warn_s": QUEST_POSE_STALE_WARN_S,
+            "quest_pose_stale_warnings": (
+                monitor.pose_stale_warnings if monitor is not None else 0
+            ),
+            "camera_stalls": monitor.camera_stalls if monitor is not None else 0,
+            "glove_stalls": monitor.glove_gaps if monitor is not None else 0,
+        },
+        "session": {
+            "run_id": ctx.run_id,
+            "segment_index": index,
+            "segment_mode": "auto" if args.no_wait else "multi",
+            "control": (
+                {
+                    "source": "controller",
+                    "side": ctx.controller.side,
+                    "start_button": ctx.controller.start_button,
+                    "discard_button": ctx.controller.discard_button,
+                    "abort_button": ctx.controller.abort_button,
+                }
+                if ctx.controller is not None
+                else {
+                    "source": "keyboard",
+                    "side": None,
+                    "start_button": "space",
+                    "discard_button": "d",
+                    "abort_button": "Ctrl+C",
+                }
+            ),
+            "key_at": standby.key_at.isoformat(timespec="milliseconds"),
+            "key_unix_ns": standby.key_unix_ns,
+            "started_at": started_at.isoformat(timespec="milliseconds"),
+            "started_unix_ns": started_unix_ns,
+            "started_monotonic_ns": started_monotonic_ns,
+            "process_started_at": ctx.session_started_at.isoformat(
+                timespec="milliseconds"
+            ),
+            "ready_wait_s": round(standby.ready_wait_s, 3),
+            "key_wait_s": round(standby.key_wait_s, 3),
+            "camera_warmup_s": round(
+                (started_monotonic_ns - standby.key_monotonic_ns) / 1e9, 3
+            ),
+            "auto_start": standby.auto_start,
+            "standby": {
+                "quest_samples_discarded": standby.quest_discarded,
+                "hand_frames_discarded": standby.hand_discarded,
+            },
+            "camera_startup": {
+                "quest_samples_discarded": quest_startup_discarded,
+                "hand_frames_discarded": hand_startup_discarded,
+            },
+        },
+        "verify": verify,
+        "env": environment_info(ctx.ffmpeg),
+        "error": (
+            str(segment_error) if segment_error is not None else None
+        ),
+    }
+    manifest = recorder.manifest(metadata)
+    recorder.write_meta(
+        {
+            key: manifest[key]
+            for key in (
+                "format_version",
+                "started_at",
+                "ended_at",
+                "rows",
+                "actual_rate_hz",
+                "duration_s",
+                "alignment",
+                "pose",
+                "hand",
+                "quest",
+                "cameras",
+                "session",
+                "runtime",
+                "verify",
+                "env",
+            )
+        }
+    )
+    recorder.__exit__(None, None, None)
+    global ACTIVE_RECORDER
+    ACTIVE_RECORDER = None
+    manifest_path = output_dir / "manifest.json"
+    with manifest_path.open("x", encoding="utf-8") as file:
+        json.dump(
+            manifest,
+            file,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        file.write("\n")
+
+    if manifest["rows"] < 2:
+        warn(
+            f"第 {index} 段手套只有 {manifest['rows']} 行，"
+            "Paxini-Align 无法对齐（建议作废或重采）"
+        )
+    log(
+        f"[INFO] 第 {index} 段结束：手套 {manifest['rows']} 帧，"
+        f"Quest {manifest['quest_rows']} 样本，"
+        f"时长 {manifest['duration_s']:.1f} s"
+    )
+    for camera_id in ctx.camera_ids:
+        video_entry = camera_videos.get(camera_id)
+        if isinstance(video_entry, tuple):
+            video, _ = video_entry
+            log(f"[INFO] {camera_id}：{video.frames} 帧")
+    for camera in cameras:
+        if camera.preview_fps > 0:
+            average = (
+                camera.preview_bytes / camera.preview_frames / 1024.0
+                if camera.preview_frames
+                else 0.0
+            )
+            log(
+                f"[INFO] {camera.camera_id} 实时预览："
+                f"{camera.preview_frames} 帧，平均 {average:.1f} KB/帧"
+            )
+    log(f"[INFO] 本段目录：{output_dir}")
+    log(f"[INFO] manifest：{manifest_path}")
+
+    summary = {
+        "index": index,
+        "output_dir": str(output_dir),
+        "duration_s": manifest["duration_s"],
+        "rows": manifest["rows"],
+        "quest_rows": manifest["quest_rows"],
+        "error": str(segment_error) if segment_error is not None else None,
+    }
+    return summary, segment_error, exit_code, hand_stopped
+
+
+def run_segment(
+    ctx: SessionContext,
+    index: int,
+    standby: StandbyInfo,
+) -> SegmentResult:
+    """Record one segment: start cameras, write data.h5, then finalise/discard."""
+    args = ctx.args
+    output_dir = make_output_dir(
+        args.output_dir if index == 1 else None
+    )
+    create_output_dir(output_dir)
+    result = SegmentResult(index=index, output_dir=output_dir, started=True)
+    cameras: list[FfmpegCamera] = []
+    recorder: Hdf5Recorder | None = None
+    recorder_entered = False
+    session_stop = False
+    hand_stopped = False
+
+    try:
+        cameras, first_at, camera_errors = create_segment_cameras(
+            ctx, output_dir
+        )
+        ctx.active_cameras = cameras
+        if STOP_EVENT.is_set():
+            raise _SegmentCancelled()
+        (
+            hand_startup_discarded,
+            quest_startup_discarded,
+            quest_min_sequence,
+        ) = prime_startup_buffers(ctx)
+        if STOP_EVENT.is_set():
+            raise _SegmentCancelled()
+
+        started_at = datetime.now().astimezone()
+        started_unix_ns = time.time_ns()
+        started_monotonic_ns = time.monotonic_ns()
+        recorder = Hdf5Recorder(
+            output_dir,
+            args.pose_source,
+            args.pose_side,
+            args.cap_side,
+            ctx.camera_ids,
+            not args.omit_distribution,
+        )
+        recorder.__enter__()
+        recorder_entered = True
+        global ACTIVE_RECORDER
+        ACTIVE_RECORDER = recorder
+
+        if ctx.live_view is not None:
+            ctx.live_view.attach_cameras(cameras)
+
+        first_frame_s: dict[str, float] = {}
+        for camera in cameras:
+            first = first_at.get(camera.camera_id)
+            start_ns = camera.start_monotonic_ns
+            if first is not None and start_ns is not None:
+                first_frame_s[camera.camera_id] = max(
+                    0.0, first - start_ns / 1e9
+                )
+        monitor = RuntimeMonitor(
+            cameras,
+            ctx.poller,
+            camera_grace_s=args.camera_start_timeout,
+            pose_source=args.pose_source,
+            pose_side=args.pose_side,
+            camera_first_frame_s=first_frame_s,
+        )
+        warmup_s = (
+            started_monotonic_ns - standby.key_monotonic_ns
+        ) / 1e9
+        log(f"[INFO] 第 {index} 段数据写入：{output_dir}")
+        log(
+            f"[INFO] 第 {index} 段按键：待机等待 {standby.key_wait_s:.1f} s，"
+            f"丢弃待机 Quest {standby.quest_discarded} 个 / "
+            f"手套 {standby.hand_discarded} 帧"
+        )
+        log(
+            f"[INFO] 按键后相机预热 {warmup_s:.2f} s；"
+            f"丢弃相机启动期手套 {hand_startup_discarded} 帧 / "
+            f"Quest {quest_startup_discarded} 个样本"
+        )
+        stop_hint = "空格"
+        discard_hint = "d"
+        abort_hint = "Ctrl+C"
+        if ctx.controller is not None:
+            stop_hint += f" / {ctx.controller.start_label}"
+            discard_hint += f" / {ctx.controller.discard_label}"
+            abort_hint += f" / {ctx.controller.abort_label}"
+        log(
+            f"[INFO] 第 {index} 段开始：按 {stop_hint} 结束本段；"
+            f"{discard_hint} 两次作废；{abort_hint} 结束整场"
+        )
+
+        control = SegmentControl(
+            threading.Event(), ctx.keys, controller=ctx.controller
+        )
+        control.start()
+        deadline = (
+            started_monotonic_ns / 1e9 + args.duration
+            if args.duration > 0.0
+            else None
+        )
+        pump_and_record(
+            recorder,
+            ctx.hand_collector,
+            ctx.quest_stream,
+            started_monotonic_ns,
+            deadline=deadline,
+            view=ctx.live_view,
+            monitor=monitor,
+            quest_min_sequence=quest_min_sequence,
+            segment_stop=control.stop_event,
+            control=control,
+        )
+
+        if control.discard_requested:
+            stop_cameras(cameras)
+            ctx.active_cameras = []
+            recorder.close()
+            ACTIVE_RECORDER = None
+            shutil.rmtree(output_dir, ignore_errors=True)
+            log(f"[INFO] 第 {index} 段已作废，目录已删除：{output_dir}")
+            result.discarded = True
+            result.stop_session = STOP_EVENT.is_set()
+            return result
+
+        session_stop = STOP_EVENT.is_set()
+        summary, segment_error, exit_code, hand_stopped = finalize_segment(
+            ctx,
+            index=index,
+            output_dir=output_dir,
+            standby=standby,
+            started_at=started_at,
+            started_unix_ns=started_unix_ns,
+            started_monotonic_ns=started_monotonic_ns,
+            hand_startup_discarded=hand_startup_discarded,
+            quest_startup_discarded=quest_startup_discarded,
+            quest_min_sequence=quest_min_sequence,
+            cameras=cameras,
+            camera_first_at=first_at,
+            camera_errors=camera_errors,
+            recorder=recorder,
+            monitor=monitor,
+            session_stop=session_stop,
+        )
+        result.recorded = summary is not None
+        result.summary = summary
+        result.hand_stopped = hand_stopped
+        result.error = segment_error
+        result.exit_code = exit_code
+        result.stop_session = session_stop or segment_error is not None
+        return result
+
+    except _SegmentCancelled:
+        stop_cameras(cameras)
+        ctx.active_cameras = []
+        if recorder is not None:
+            try:
+                recorder.close()
+            except Exception as exc:  # pragma: no cover - defensive
+                warn(f"关闭未完成的 data.h5 失败：{exc}")
+            ACTIVE_RECORDER = None
+        shutil.rmtree(output_dir, ignore_errors=True)
+        log(
+            f"[INFO] 第 {index} 段在开始前被取消，目录已清理：{output_dir}"
+        )
+        result.stop_session = True
+        result.exit_code = 130
+        return result
+
+    except (SegmentStartupError, RuntimeError, OSError) as exc:
+        if recorder is None or not recorder_entered:
+            stop_cameras(cameras)
+            ctx.active_cameras = []
+            result.failure_artifact = write_segment_failure(
+                ctx,
+                output_dir,
+                exc,
+                standby.key_at,
+                cameras,
+            )
+            shutil.rmtree(output_dir, ignore_errors=True)
+            error(f"第 {index} 段启动失败：{exc}")
+            result.error = exc
+            result.exit_code = 2
+            result.stop_session = True
+            return result
+        # The recorder exists: keep whatever was written for diagnosis; do not
+        # delete a directory that may hold a readable data.h5.
+        stop_cameras(cameras)
+        ctx.active_cameras = []
+        try:
+            recorder.close()
+        except Exception as close_exc:  # pragma: no cover - defensive
+            warn(f"关闭 data.h5 失败：{close_exc}")
+        ACTIVE_RECORDER = None
+        error(f"第 {index} 段收尾失败：{exc}")
+        result.error = exc
+        result.exit_code = 2
+        result.stop_session = True
+        return result
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    global ABORT_REASON
+    global ABORT_REASON, ACTIVE_RECORDER, ACTIVE_KEY_READER
     parser = build_parser()
     # Read --config first, then turn the file into defaults, then parse again so
     # an explicit command-line argument still overrides the file.
@@ -3040,8 +4220,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config:
         log(f"[INFO] 已加载配置：{config_path}（{len(config)} 项）")
     elif config_path == DEFAULT_CONFIG_PATH:
-        # 默认文件不存在时，检查是不是还留着改名前的那份 JSON：静默忽略会让人
-        # 以为配置生效了，实际跑的是内置默认值。
         legacy = DEFAULT_CONFIG_PATH.with_suffix(".json")
         if legacy.is_file():
             warn(
@@ -3067,48 +4245,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.list_devices:
         return list_devices(args.ffmpeg)
 
-    if not args.no_wait and not sys.stdin.isatty():
+    # Which controller drives the segment loop (None when Quest is disabled):
+    # auto picks the controller whose pose is NOT the selected pose source.
+    controller_side: str | None = None
+    if not args.no_quest:
+        controller_side = resolve_control_side(
+            args.pose_source, args.pose_side, args.control_side
+        )
+    if not args.no_wait and not sys.stdin.isatty() and controller_side is None:
         error(
-            "需要按任意键开始采集，但 stdin 不是终端（nohup/管道/重定向）。"
-            "请直接在终端运行，或加 --no-wait 让它就绪后自动开始"
+            "没有手柄控制（--no-quest），且 stdin 不是终端（nohup/管道/重定向）。"
+            "请直接在终端运行，或加 --no-wait 自动开始且只采一段"
         )
         return 2
 
     reader: XrtReader | None = None
     poller: QuestPoller | None = None
     quest_setup: Any = None
-    cameras: list[FfmpegCamera] = []
-    started_cameras: list[FfmpegCamera] = []
-    camera_devices: dict[str, str] = {}
-    camera_videos: dict[str, Any] = {}
-    camera_errors: dict[str, str] = {}
     hand_collector: HandCollector | None = None
-    recorder: Hdf5Recorder | None = None
-    monitor: RuntimeMonitor | None = None
-    live_view: Any | None = None
-    recorder_entered = False
-    poller_started = False
-    exit_code = 0
-    startup_error: Exception | None = None
-    session_started_at = datetime.now().astimezone()
-    started_monotonic_ns = time.monotonic_ns()
-    start_info: StartInfo | None = None
-    output_dir = make_output_dir(args.output_dir)
-    output_dir_preexisting = output_dir.exists()
+    keys: KeyReader | None = None
+    ctx: SessionContext | None = None
     camera_slots = selected_camera_slots(args)
     camera_ids = tuple(f"{args.cap_side}_{slot}" for slot in camera_slots)
     slot_by_camera = dict(zip(camera_ids, camera_slots))
     resolved_hand_port = args.hand_port
     ffmpeg: str | None = None
+    camera_devices: dict[str, str] = {}
     quest_stream = TimedStream(max_samples=max(600, int(args.quest_rate * 10)))
+    session_started_at = datetime.now().astimezone()
+    run_id = session_started_at.strftime("%Y%m%d_%H%M%S")
+    saved_segments: list[dict[str, Any]] = []
+    discarded_segments = 0
+    hand_stopped = False
+    poller_started = False
+    exit_code = 0
+    startup_error: Exception | None = None
+    failure_artifact_written = False
 
     try:
         resolved_hand_port = resolve_hand_port(args.hand_port)
 
-        # 三条链路各自启动、互不等待。这里的先后只按「前置准备最慢」排，不是依赖：
-        # Quest 的 ADB 安装最慢且不涉及任何 pose 等待，所以放最前面；相机节点
-        # 解析是配置检查（节点不存在属于用错参数，不是运行期掉线），仍然硬失败；
-        # 手套是唯一必需源，它的连接与启动失败时还没有 data.h5，按启动失败收场。
+        # Three sources start independently. Quest is first because ADB/PC
+        # Service setup is the slowest and does not wait for any pose; camera
+        # node discovery is a configuration check and fails hard; the glove is
+        # the only mandatory source and its failure is still a startup failure
+        # (no data.h5 exists yet).
         if args.no_quest:
             warn(
                 "已禁用 Quest（--no-quest）：只采集手套与相机，"
@@ -3142,12 +4323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "运行期只查采样计数是否还在增长，不等待有效 pose"
                 )
             except (QuestSetupError, RuntimeError, OSError, ImportError) as exc:
-                # 只清掉没起来的 poller；已经在跑的线程要留给 finally 收，
-                # 否则它会一直持有 SDK 调用。
                 if not poller_started:
                     poller = None
-                # 配置了 Quest 就等于要求它在场：装配失败和运行期掉线是同一件
-                # 事，只是一个发现得早、还没有 data.h5，代价更小。
                 raise RuntimeError(
                     f"Quest 已配置但装配失败（{exc}）；"
                     "不戴头显请显式加 --no-quest，或先手动起 PC Service / APK"
@@ -3175,44 +4352,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
 
-        # The output dir must exist before camera.open(): open() clears stale
-        # progress/log files under cameras/, and create_output_dir() refuses to
-        # reuse an existing directory.
-        create_output_dir(output_dir)
-
-        if camera_slots:
-            camera_dir = output_dir / "cameras"
-            cameras = [
-                FfmpegCamera(
-                    camera_id,
-                    camera_devices[slot],
-                    camera_dir,
-                    args.camera_width,
-                    args.camera_height,
-                    args.camera_fps,
-                    args.video_codec,
-                    ffmpeg,
-                    preview_fps=args.view_video_fps if args.view else 0.0,
-                    preview_width=args.view_video_width,
-                )
-                for slot, camera_id in zip(camera_slots, camera_ids)
-            ]
-            for camera in cameras:
-                try:
-                    camera.open()
-                except Exception as exc:
-                    camera_errors[camera.camera_id] = str(exc)
-                    error(f"PXCap {camera.camera_id} 摄像头打开失败：{exc}")
-            if camera_errors:
-                raise RuntimeError(
-                    "摄像头打开失败，本次配置要求全部在录："
-                    + "；".join(
-                        f"{camera_id}: {reason}"
-                        for camera_id, reason in camera_errors.items()
-                    )
-                    + "（只录一路请用 --camera-mode cam0 / cam1）"
-                )
-
         hand_collector = HandCollector(
             resolved_hand_port,
             args.hand_rate,
@@ -3221,120 +4360,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         hand_collector.connect()
         hand_collector.start()
 
-        # Standby gate: real Quest selected pose + real glove frames -> start
-        # cameras and wait for their first frames -> print "ready" -> wait for
-        # a key. The cameras record a pre-roll before the key; Quest/glove
-        # standby samples are discarded; data.h5 is created only at the key.
-        gate = StartGate(
-            args,
-            poller if poller_started else None,
-            quest_stream,
-            hand_collector,
-            cameras,
-            started_cameras,
-        )
-        log(
-            "[INFO] 等待就绪：Quest 选定位姿 + 手套真实出帧；"
-            "就绪后启动相机并等首帧，然后按键开始"
-        )
-        start_info = gate.wait()
-        if start_info is None:
-            raise StartAborted("用户在就绪前按 Ctrl+C 中止，未生成 data.h5")
+        if not args.no_wait and sys.stdin.isatty():
+            keys = KeyReader()
+            keys.open()
+            ACTIVE_KEY_READER = keys
 
-        # --duration is from the key, not from "after the recorder/view/monitor
-        # are set up"; the post-key setup can take a visible amount of time.
-        deadline = (
-            start_info.started_monotonic_ns / 1e9 + args.duration
-            if args.duration > 0.0
-            else None
+        controller: ControllerControl | None = None
+        if controller_side is not None and poller_started:
+            controller = ControllerControl(controller_side)
+        ctx = SessionContext(
+            args=args,
+            poller=poller if poller_started else None,
+            quest_stream=quest_stream,
+            hand_collector=hand_collector,
+            reader=reader,
+            quest_setup=quest_setup,
+            hand_port=resolved_hand_port,
+            camera_devices=camera_devices,
+            camera_ids=camera_ids,
+            slot_by_camera=slot_by_camera,
+            ffmpeg=ffmpeg,
+            pose_side_requested=pose_side_requested,
+            session_started_at=session_started_at,
+            run_id=run_id,
+            keys=keys,
+            controller=controller,
+            control_side=(controller_side if controller is not None else None),
         )
-
-        recorder = Hdf5Recorder(
-            output_dir,
-            args.pose_source,
-            args.pose_side,
-            args.cap_side,
-            camera_ids,
-            not args.omit_distribution,
-        )
-        recorder.__enter__()
-        recorder_entered = True
-        # The final drain in ``finally`` uses this for its progress log; set it
-        # before anything that can fail, not only after the monitor is built.
-        started_monotonic_ns = start_info.started_monotonic_ns
-        global ACTIVE_RECORDER
-        ACTIVE_RECORDER = recorder
-        log(f"[INFO] 数据写入：{output_dir}")
-        log(
-            f"[INFO] 按键开始：就绪等待 {start_info.ready_wait_s:.1f} s，"
-            f"按键等待 {start_info.key_wait_s:.1f} s；"
-            f"丢弃待机 Quest {start_info.quest_discarded} 个样本 / "
-            f"手套 {start_info.hand_discarded} 帧"
-        )
-        for camera_id, pre_roll in start_info.camera_pre_roll_s.items():
-            log(
-                f"[INFO] {camera_id} 预录 {pre_roll:.2f} s"
-                "（按键前相机已在录，下游 Align 按公共窗口丢弃）"
-            )
-
         if args.view:
-            try:
-                preview_ids = tuple(
-                    camera.camera_id
-                    for camera in started_cameras
-                    if camera.preview_fps > 0
-                )
-                title = f"PXCap III 实时 · {output_dir.name}"
-                from live_view import default_view_mode
-
-                view_mode = (
-                    args.view_mode if args.view_mode != "auto" else default_view_mode()
-                )
-                if view_mode == "html":
-                    from live_view import HtmlLiveView
-
-                    live_view = HtmlLiveView(
-                        CAP_SLOTS,
-                        fps=args.view_video_fps,
-                        title=title,
-                        camera_ids=preview_ids,
-                    )
-                    live_view.attach_cameras(started_cameras)
-                    log(f"[INFO] 实时视图（浏览器版）：{live_view.url}")
-                else:
-                    from live_view import LiveView
-
-                    live_view = LiveView(
-                        CAP_SLOTS,
-                        fps=args.view_fps,
-                        title=title,
-                        camera_ids=preview_ids,
-                    )
-                    live_view.attach_cameras(started_cameras)
-                    log(
-                        "[INFO] 实时视图已在独立进程打开"
-                        "（关窗或按 q 只关视图，录制继续）"
-                    )
-            except Exception as exc:
-                live_view = None
-                warn(f"实时视图打不开：{exc}；采集继续，可以用 --html 事后回放")
-
-        # 只检查「配置了」的源：camera_slots 为空时 started_cameras 也是空的，
-        # --no-quest 时根本没有 poller。任何一路失效都由 monitor 中止整场。
-        monitor = RuntimeMonitor(
-            started_cameras,
-            poller if poller_started else None,
-            camera_grace_s=args.camera_start_timeout,
-            pose_source=args.pose_source,
-            pose_side=args.pose_side,
-            camera_first_frame_s=start_info.camera_first_frame_s,
-        )
+            ctx.live_view = open_live_view(ctx)
         checked = ["手套"]
-        if started_cameras:
+        if camera_ids:
             checked.append(
-                "相机(" + ",".join(c.camera_id for c in started_cameras) + ")"
+                "相机(" + ",".join(camera_ids) + ")"
             )
-        if poller_started:
+        if ctx.poller is not None:
             checked.append("Quest")
         log(
             "[INFO] 运行期检查已启用："
@@ -3343,23 +4403,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"手套停滞 {RuntimeMonitor.GLOVE_STALL_S:g} s 即中止，"
             f"Quest 选定位姿 {QUEST_POSE_STALE_WARN_S:g} s 未变化只告警"
         )
-        log("开始采集：手套/相机/Quest 已就绪，按键后同时记录；按 Ctrl+C 停止")
-        while not STOP_EVENT.is_set():
-            pump_and_record(
-                recorder,
-                hand_collector,
-                quest_stream,
-                started_monotonic_ns,
-                deadline,
-                view=live_view,
-                monitor=monitor,
-                quest_min_sequence=start_info.quest_min_sequence,
-            )
 
-    except StartAborted as exc:
-        startup_error = exc
-        exit_code = 130
-        log(str(exc))
+        segment_index = 0
+        while not STOP_EVENT.is_set():
+            segment_index += 1
+            gate = StartGate(
+                args,
+                ctx.poller,
+                quest_stream,
+                hand_collector,
+                keys,
+                controller=ctx.controller,
+            )
+            gate.segment_index = segment_index
+            start_hint = "空格"
+            if ctx.controller is not None:
+                start_hint += f" / {ctx.controller.start_label}"
+            log(
+                f"[INFO] 等待第 {segment_index} 段："
+                f"Quest/手套就绪后按 {start_hint} 开始"
+            )
+            standby = gate.wait()
+            if standby is None:
+                break
+            result = run_segment(ctx, segment_index, standby)
+            if result.summary is not None:
+                saved_segments.append(result.summary)
+            if result.discarded:
+                discarded_segments += 1
+            if result.hand_stopped:
+                hand_stopped = True
+            if result.failure_artifact:
+                failure_artifact_written = True
+            if result.exit_code:
+                exit_code = result.exit_code
+            if result.error is not None:
+                startup_error = result.error
+            if result.stop_session:
+                break
+            if args.no_wait:
+                break
+
+        if (
+            exit_code == 130
+            and (saved_segments or discarded_segments)
+        ):
+            exit_code = 0
+        if (
+            not saved_segments
+            and not discarded_segments
+            and STOP_EVENT.is_set()
+            and startup_error is None
+            and exit_code == 0
+        ):
+            exit_code = 130
+
     except (QuestSetupError, RuntimeError, OSError, ImportError) as exc:
         startup_error = exc
         error(str(exc))
@@ -3367,34 +4465,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         STOP_EVENT.set()
         if ABORT_REASON is not None and startup_error is None:
-            # 运行期中止：文件照常收尾，但 manifest.error 要写明原因、退出码非 0
             startup_error = RuntimeError(ABORT_REASON)
             exit_code = 2
-        hand_stopped = True
-        if hand_collector is not None:
+        if ACTIVE_RECORDER is not None:
+            warn("会话异常退出：尝试把当前 data.h5 紧急落盘 ...")
+            try:
+                ACTIVE_RECORDER.emergency_save()
+            except Exception as exc:  # pragma: no cover - defensive
+                warn(f"紧急落盘失败：{exc}")
+            ACTIVE_RECORDER = None
+        if hand_collector is not None and not hand_stopped:
             log("[INFO] 停止 PXCap 连续采集 ...")
             hand_stopped, _ = call_with_timeout(
                 "停止 PXCap 连续采集",
                 hand_collector.stop,
                 2.5,
-            )
-        if (
-            recorder is not None
-            and recorder_entered
-            and hand_collector is not None
-        ):
-            pump_and_record(
-                recorder,
-                hand_collector,
-                quest_stream,
-                started_monotonic_ns,
-                final=True,
-                view=live_view,
-                quest_min_sequence=(
-                    start_info.quest_min_sequence
-                    if start_info is not None
-                    else None
-                ),
             )
         if poller is not None and poller_started:
             log("[INFO] 停止 Quest SDK 轮询 ...")
@@ -3408,22 +4493,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"Quest 轮询失败：{poller.failure}"
                     )
                 exit_code = 2
-
-        # 三路各自收尾，互不依赖顺序：每路都有自己的超时，任何一路卡住
-        # 都只影响它自己。相机必须在这里收掉，后面 probe() 要读已写完的 mkv。
-        for camera in started_cameras:
-            log(f"[INFO] 停止 PXCap {camera.camera_id} 摄像头 ...")
-            call_with_timeout(
-                f"停止 PXCap {camera.camera_id} 摄像头",
-                camera.stop,
-                6.0,
-            )
-            if camera.failure is not None and startup_error is None:
-                startup_error = RuntimeError(
-                    f"PXCap {camera.camera_id} 摄像头失败：{camera.failure}"
-                )
-                exit_code = 2
-
+        if keys is not None:
+            keys.close()
+            ACTIVE_KEY_READER = None
+        if ctx is not None and ctx.live_view is not None:
+            try:
+                ctx.live_view.close()
+                if getattr(ctx.live_view, "dropped", 0):
+                    log(
+                        f"[INFO] 实时视图丢弃 {ctx.live_view.dropped} 帧"
+                        "（视图跟不上，录制不受影响）"
+                    )
+            except Exception as exc:  # pragma: no cover - defensive
+                warn(f"关闭实时视图失败：{exc}")
+            ctx.live_view = None
+        if ctx is not None and ctx.active_cameras:
+            stop_cameras(ctx.active_cameras)
+            ctx.active_cameras = []
         if reader is not None:
             if poller is not None and poller_started and poller.is_alive():
                 warn(
@@ -3432,524 +4518,78 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 call_with_timeout("关闭 Quest SDK", reader.close, 2.0)
+        if hand_collector is not None and hand_stopped:
+            call_with_timeout(
+                "断开 PXCap",
+                hand_collector.disconnect,
+                2.0,
+            )
+        elif hand_collector is not None:
+            warn("PXCap 停止超时，跳过断开调用以避免再次阻塞")
+
+        log("=" * 68)
+        if saved_segments:
+            log(
+                f"[INFO] 会话 {run_id} 结束：保存 {len(saved_segments)} 段，"
+                f"作废 {discarded_segments} 段"
+            )
+            for item in saved_segments:
+                log(
+                    f"[INFO]   第 {item['index']} 段 {item['output_dir']}："
+                    f"{item['duration_s']:.1f} s，手套 {item['rows']} 行，"
+                    f"Quest {item['quest_rows']} 样本"
+                )
+        else:
+            log(
+                f"[INFO] 会话 {run_id} 结束：没有保存任何段"
+                + (f"，作废 {discarded_segments} 段" if discarded_segments else "")
+            )
+        if startup_error is not None:
+            log(f"[INFO] 错误：{startup_error}")
+        if (
+            exit_code == 130
+            and not saved_segments
+            and not discarded_segments
+        ):
+            log("[INFO] 开始前按 Ctrl+C 中止，未生成 data.h5")
+        log("=" * 68)
 
         if (
-            recorder is not None
-            and recorder_entered
-            and hand_collector is not None
+            startup_error is not None
+            and not saved_segments
+            and not failure_artifact_written
+            and exit_code != 130
         ):
-            for camera in started_cameras:
-                try:
-                    video = camera.probe()
-                except RuntimeError as exc:
-                    # 就绪检测里已经判死的相机保留更具体的原因，别被
-                    # "未生成视频文件" 覆盖掉。
-                    camera_errors.setdefault(camera.camera_id, str(exc))
-                    error(str(exc))
-                    if startup_error is None:
-                        startup_error = exc
-                    exit_code = 2
-                    continue
-                try:
-                    info = recorder.write_camera_timestamps(
-                        camera.camera_id,
-                        video.timestamps_ns,
-                        monotonic_ns=video.timestamps_monotonic_ns,
-                    )
-                except RuntimeError as exc:
-                    camera_errors.setdefault(camera.camera_id, str(exc))
-                    error(str(exc))
-                    if startup_error is None:
-                        startup_error = exc
-                    exit_code = 2
-                    continue
-                log(
-                    f"[INFO] PXCap {camera.camera_id} 视频帧：{info['frames']}，"
-                    f"实际 {video.actual_fps:.1f} fps"
-                )
-                camera_videos[camera.camera_id] = (video, info)
-
-            cap_window = recorder.cap_window_unix_ns()
-            if cap_window is not None:
-                cap_first, cap_last = cap_window
-                for camera_id, entry in camera_videos.items():
-                    video, info = entry
-                    first = info["first_timestamp_unix_ns"]
-                    if first is None:
-                        continue
-                    gap_s = (first - cap_first) / 1e9
-                    if gap_s > SESSION_START_TOLERANCE_S:
-                        warn(
-                            f"{camera_id} 首帧比手套首帧晚 {gap_s:+.1f} 秒，"
-                            "相机没覆盖到录制开头（仅提示，文件里不做对齐）"
-                        )
-                    elif -gap_s > CAMERA_PRE_ROLL_WARN_S:
-                        warn(
-                            f"{camera_id} 预录 {-gap_s:.1f} 秒，"
-                            f"超过预期上限 {CAMERA_PRE_ROLL_WARN_S:g} 秒"
-                        )
-                # Quest 只剩 SDK 时间戳，域未知，无法与手套的单调钟比较，
-                # 因此这里不做覆盖检查；两路是否同场只能靠行数是否都非 0 粗判。
-                # --no-quest 时 quest 组本来就是 0 行，别报一条假警告。
-                if not args.no_quest and recorder.quest_rows == 0:
-                    warn("本次没有采到任何 Quest 样本（quest 组为 0 行）")
-                if (
-                    not args.no_quest
-                    and recorder.quest_rows > 0
-                    and recorder.quest_valid_rows == 0
-                    and startup_error is None
-                ):
-                    reason = (
-                        "Quest 样本全部无效（sdk_timestamp_ns 全为 -1、tracked 全为 false）；"
-                        "戴上并解锁头显、让 APK 保持前台并开启 Tracking/Send 后重采"
-                    )
-                    error(reason)
-                    startup_error = RuntimeError(reason)
-                    exit_code = 2
-
-            verify = recorder.verify_rows()
-            if verify["row_mismatch"]:
-                error(
-                    "HDF5 行数自检失败："
-                    + ", ".join(
-                        f"{item['dataset']}={item['rows']}"
-                        f"(应为 {item['expected']})"
-                        for item in verify["row_mismatch"]
-                    )
-                )
-                if startup_error is None:
-                    startup_error = RuntimeError("HDF5 行数自检失败")
-                exit_code = 2
-
-            actual_hand_rate = recorder.capture_rate_hz
-            # 三路是各自启动的，起止时刻必然不同；manifest 记下各自的实际窗口，
-            # 让人一眼看出谁先开始、谁先结束，而不是靠日志里的时间戳去倒推。
-            hand_window = recorder.cap_window_unix_ns()
-            hand_mono_window = recorder.cap_window_monotonic_ns()
-            quest_sdk_window = recorder.quest_window_sdk_ns()
-            quest_host_window = recorder.quest_window_host_unix_ns()
-            quest_host_mono_window = recorder.quest_window_host_monotonic_ns()
-            camera_first_frame = monitor.first_frame_s if monitor else {}
-            cap_first = cap_window[0] if cap_window is not None else None
-            camera_metadata: dict[str, Any] = {}
-            for camera_id in camera_ids:
-                entry: dict[str, Any] = {
-                    "device": camera_devices.get(slot_by_camera[camera_id]),
-                    "backend": "linux",
-                    "file": f"cameras/{camera_id}.mkv",
-                    "requested_width": args.camera_width,
-                    "requested_height": args.camera_height,
-                    "requested_fps": args.camera_fps,
-                    "codec": args.video_codec,
-                    "error": camera_errors.get(camera_id),
-                    "first_frame_s": camera_first_frame.get(camera_id),
-                }
-                video_entry = camera_videos.get(camera_id)
-                if isinstance(video_entry, tuple):
-                    video, info = video_entry
-                    entry.update(
-                        {
-                            "frames": info["frames"],
-                            "width": video.width,
-                            "height": video.height,
-                            "avg_fps": video.avg_fps,
-                            "actual_fps": video.actual_fps,
-                            "duration_s": video.duration_s,
-                            "first_timestamp_unix_ns": (
-                                info["first_timestamp_unix_ns"]
-                            ),
-                            "last_timestamp_unix_ns": (
-                                info["last_timestamp_unix_ns"]
-                            ),
-                            "duplicate_timestamps": info.get(
-                                "duplicate_timestamps", 0
-                            ),
-                            "monotonic_available": info.get(
-                                "monotonic_available", False
-                            ),
-                            "first_timestamp_monotonic_ns": info.get(
-                                "first_timestamp_monotonic_ns"
-                            ),
-                            "last_timestamp_monotonic_ns": info.get(
-                                "last_timestamp_monotonic_ns"
-                            ),
-                        }
-                    )
-                    first_unix = info.get("first_timestamp_unix_ns")
-                    entry["pre_roll_s"] = (
-                        round(
-                            (
-                                start_info.started_unix_ns
-                                - int(first_unix)
-                            )
-                            / 1e9,
-                            3,
-                        )
-                        if start_info is not None
-                        and first_unix is not None
-                        and int(first_unix) < start_info.started_unix_ns
-                        else 0.0
-                    )
-                camera_metadata[camera_id] = entry
-
-            metadata = {
-                "hand": {
-                    "port": resolved_hand_port,
-                    "side": args.cap_side,
-                    "pose_side_requested": pose_side_requested,
-                    "target_rate_hz": args.hand_rate,
-                    "actual_rate_hz": actual_hand_rate,
-                    "sdk_version": hand_collector.sdk_version,
-                    "controller_version": hand_collector.controller_version,
-                    "sensor_versions": hand_collector.sensor_versions,
-                    "sn": hand_collector.sn,
-                    "fault": hand_collector.fault,
-                    "fault_error": hand_collector.fault_error,
-                    "info_errors": hand_collector.info_errors,
-                    "snapshot_errors": hand_collector.snapshot_errors,
-                    "queue_overflows": hand_collector.queue_overflows,
-                    "callback_calls": hand_collector.callback_count,
-                    "callback_mean_ms": hand_collector.callback_mean_ms,
-                    "callback_max_ms": hand_collector.callback_max_ms,
-                    "distribution_included": not args.omit_distribution,
-                    "standby_frames_discarded": (
-                        start_info.hand_discarded if start_info else 0
-                    ),
-                    "first_timestamp_unix_ns": (
-                        hand_window[0] if hand_window else None
-                    ),
-                    "last_timestamp_unix_ns": (
-                        hand_window[1] if hand_window else None
-                    ),
-                    "first_timestamp_monotonic_ns": (
-                        hand_mono_window[0] if hand_mono_window else None
-                    ),
-                    "last_timestamp_monotonic_ns": (
-                        hand_mono_window[1] if hand_mono_window else None
-                    ),
-                },
-                "quest": {
-                    "enabled": not args.no_quest and poller is not None,
-                    "timestamp_source": "sdk_provided + host_receive",
-                    # Per-getter failures are swallowed by XrtReader.call (an
-                    # optional API missing must not kill the run), so they are
-                    # only visible here and on stderr once. Without this a dead
-                    # PC Service leaves 7200 all-NaN rows and no trace.
-                    "errors": (
-                        dict(reader.errors) if reader is not None else {}
-                    ),
-                    "timestamp_fields": [
-                        "sdk_timestamp_ns",
-                        "body_timestamp_ns",
-                        "motion_timestamp_ns",
-                        "body_joints_timestamp_ns",
-                    ],
-                    "host_receive_fields": [
-                        "host_unix_ns",
-                        "host_monotonic_ns",
-                    ],
-                    "error": (
-                        str(poller.failure)
-                        if poller is not None and poller.failure is not None
-                        else None
-                    ),
-                    "rows": recorder.quest_rows,
-                    "valid_rows": recorder.quest_valid_rows,
-                    "first_sequence": recorder.first_quest_sequence,
-                    "last_sequence": recorder.last_quest_sequence,
-                    "standby_samples_discarded": (
-                        start_info.quest_discarded if start_info else 0
-                    ),
-                    "selected_pose": {
-                        "source": args.pose_source,
-                        "side": (
-                            None
-                            if args.pose_source == "head"
-                            else args.pose_side
-                        ),
-                        "required_consecutive_samples": args.quest_ready_samples,
-                        "stale_warn_s": QUEST_POSE_STALE_WARN_S,
-                        "standby_changes": (
-                            start_info.pose_watch.changes
-                            if start_info is not None
-                            else 0
-                        ),
-                        "runtime_samples": (
-                            monitor.pose_watch.samples
-                            if monitor is not None and monitor.pose_watch is not None
-                            else 0
-                        ),
-                        "runtime_valid_samples": (
-                            monitor.pose_watch.valid_samples
-                            if monitor is not None and monitor.pose_watch is not None
-                            else 0
-                        ),
-                        "runtime_changes": (
-                            monitor.pose_watch.changes
-                            if monitor is not None and monitor.pose_watch is not None
-                            else 0
-                        ),
-                        "stale_max_s": (
-                            round(monitor.pose_stale_max_s, 3)
-                            if monitor is not None
-                            else 0.0
-                        ),
-                        "stale_warnings": (
-                            monitor.pose_stale_warnings
-                            if monitor is not None
-                            else 0
-                        ),
-                    },
-                    "samples_dropped": quest_stream.dropped,
-                    "setup_adb_skipped": args.skip_adb,
-                    "apk_package": args.package,
-                    "adb_serial": (
-                        quest_setup.serial if quest_setup is not None else None
-                    ),
-                    "adb_wireless": (
-                        quest_setup.wireless if quest_setup is not None else None
-                    ),
-                    "poller_alive": bool(poller_started)
-                    and poller is not None
-                    and poller.failure is None,
-                    "first_sdk_timestamp_ns": (
-                        quest_sdk_window[0] if quest_sdk_window else None
-                    ),
-                    "last_sdk_timestamp_ns": (
-                        quest_sdk_window[1] if quest_sdk_window else None
-                    ),
-                    "first_host_unix_ns": (
-                        quest_host_window[0] if quest_host_window else None
-                    ),
-                    "last_host_unix_ns": (
-                        quest_host_window[1] if quest_host_window else None
-                    ),
-                    "first_host_monotonic_ns": (
-                        quest_host_mono_window[0]
-                        if quest_host_mono_window
-                        else None
-                    ),
-                    "last_host_monotonic_ns": (
-                        quest_host_mono_window[1]
-                        if quest_host_mono_window
-                        else None
-                    ),
-                    "poll_rate_hz": args.quest_rate,
-                    "polls": poller.samples if poller is not None else 0,
-                    "poller_overruns": (
-                        poller.overruns if poller is not None else 0
-                    ),
-                },
-                "cameras": {
-                    "enabled": bool(camera_slots),
-                    "backend": "linux",
-                    "timestamp_clock": "host_unix_ns",
-                    "mode": (
-                        "none"
-                        if not camera_slots
-                        else "both"
-                        if len(camera_slots) == 2
-                        else camera_slots[0]
-                    ),
-                    "cap_side": args.cap_side,
-                    "slots": list(camera_slots),
-                    "camera_ids": list(camera_ids),
-                    "first_frame_s": camera_first_frame,
-                    "per_camera": camera_metadata,
-                },
-                "runtime": {
-                    "abort_reason": ABORT_REASON,
-                    "configured_sources": (
-                        ["glove"]
-                        + (["camera"] if camera_slots else [])
-                        + ([] if args.no_quest else ["quest"])
-                    ),
-                    "camera_frame_check_hz": 1.0 / RuntimeMonitor.FRAME_CHECK_S,
-                    "camera_stall_limit_s": RuntimeMonitor.CAMERA_STALL_S,
-                    "glove_stall_limit_s": RuntimeMonitor.GLOVE_STALL_S,
-                    "quest_valid_grace_s": RuntimeMonitor.QUEST_VALID_GRACE_S,
-                    "quest_valid_stall_limit_s": RuntimeMonitor.QUEST_VALID_STALL_S,
-                    "quest_pose_stale_warn_s": QUEST_POSE_STALE_WARN_S,
-                    "quest_pose_stale_warnings": (
-                        monitor.pose_stale_warnings if monitor else 0
-                    ),
-                    "camera_stalls": monitor.camera_stalls if monitor else 0,
-                    "glove_stalls": monitor.glove_gaps if monitor else 0,
-                },
-                "session": {
-                    "started_at": (
-                        start_info.started_at.isoformat(
-                            timespec="milliseconds"
-                        )
-                        if start_info is not None
-                        else None
-                    ),
-                    "started_unix_ns": (
-                        start_info.started_unix_ns
-                        if start_info is not None
-                        else None
-                    ),
-                    "started_monotonic_ns": (
-                        start_info.started_monotonic_ns
-                        if start_info is not None
-                        else None
-                    ),
-                    "process_started_at": session_started_at.isoformat(
-                        timespec="milliseconds"
-                    ),
-                    "ready_wait_s": (
-                        round(start_info.ready_wait_s, 3)
-                        if start_info is not None
-                        else None
-                    ),
-                    "key_wait_s": (
-                        round(start_info.key_wait_s, 3)
-                        if start_info is not None
-                        else None
-                    ),
-                    "auto_start": (
-                        bool(start_info.auto_start)
-                        if start_info is not None
-                        else False
-                    ),
-                    "standby": {
-                        "quest_samples_discarded": (
-                            start_info.quest_discarded
-                            if start_info is not None
-                            else 0
-                        ),
-                        "hand_frames_discarded": (
-                            start_info.hand_discarded
-                            if start_info is not None
-                            else 0
-                        ),
-                    },
-                },
-                "verify": verify,
-                "env": environment_info(ffmpeg),
-                "error": (
-                    str(startup_error) if startup_error is not None else None
-                ),
-            }
-            manifest = recorder.manifest(metadata)
-            recorder.write_meta(
-                {
-                    key: manifest[key]
-                    for key in (
-                        "format_version",
-                        "started_at",
-                        "ended_at",
-                        "rows",
-                        "actual_rate_hz",
-                        "duration_s",
-                        "alignment",
-                        "pose",
-                        "hand",
-                        "quest",
-                        "cameras",
-                        "session",
-                        "runtime",
-                        "verify",
-                        "env",
-                    )
-                }
+            failure_root = (
+                Path(args.output_dir).expanduser().resolve().parent
+                if args.output_dir
+                else DEFAULT_OUTPUT_ROOT
             )
-            recorder.__exit__(None, None, None)
-            if live_view is not None:
-                live_view.close()
-                if live_view.dropped:
-                    log(
-                        f"[INFO] 实时视图丢弃 {live_view.dropped} 帧"
-                        "（视图跟不上，录制不受影响）"
-                    )
-            manifest_path = output_dir / "manifest.json"
-            with manifest_path.open("x", encoding="utf-8") as file:
-                json.dump(
-                    manifest,
-                    file,
-                    ensure_ascii=False,
-                    indent=2,
-                    allow_nan=False,
-                )
-                file.write("\n")
-
-            if hand_stopped:
-                call_with_timeout(
-                    "断开 PXCap",
-                    hand_collector.disconnect,
-                    2.0,
-                )
-            else:
-                warn("PXCap 停止超时，跳过断开调用以避免再次阻塞")
-            log(
-                f"[INFO] 采集结束：手套 {recorder.cap_rows} 帧，"
-                f"Quest {recorder.quest_rows} 样本"
-            )
-            for camera_id in camera_ids:
-                video_entry = camera_videos.get(camera_id)
-                if isinstance(video_entry, tuple):
-                    video, _ = video_entry
-                    log(f"[INFO] {camera_id}：{video.frames} 帧")
-            for camera in cameras:
-                if camera.preview_fps > 0:
-                    average = (
-                        camera.preview_bytes / camera.preview_frames / 1024.0
-                        if camera.preview_frames
-                        else 0.0
-                    )
-                    log(
-                        f"[INFO] {camera.camera_id} 实时预览："
-                        f"{camera.preview_frames} 帧，平均 {average:.1f} KB/帧"
-                    )
-            log(f"[INFO] manifest：{manifest_path}")
-        elif hand_collector is not None:
-            if hand_stopped:
-                call_with_timeout(
-                    "断开 PXCap",
-                    hand_collector.disconnect,
-                    2.0,
-                )
-
-        if not recorder_entered and isinstance(startup_error, StartAborted):
-            # Ctrl+C before the key is a cancelled session, not a failure: no
-            # data_* directory, no _startup_failures artifact, just a log line.
-            if not output_dir_preexisting:
-                shutil.rmtree(output_dir, ignore_errors=True)
-            log("就绪前中止：已清理本次输出目录，未生成 data.h5")
-        elif not recorder_entered and (
-            startup_error is not None or exit_code != 0
-        ):
-            failure_root = output_dir.parent / "_startup_failures"
             stamp = session_started_at.strftime("%Y%m%d_%H%M%S")
             label = startup_failure_label(startup_error)
-            base = failure_root / f"{stamp}_{label}"
+            base = failure_root / "_startup_failures" / f"{stamp}_{label}"
             failure_dir = base
             suffix = 2
             while failure_dir.exists():
                 failure_dir = base.with_name(f"{base.name}_{suffix}")
                 suffix += 1
-            failure_path = write_startup_failure(
-                failure_dir,
-                startup_error,
-                started_at=session_started_at,
-                cap_side=args.cap_side,
-                pose_source=args.pose_source,
-                pose_side=args.pose_side,
-                pose_side_requested=pose_side_requested,
-                hand_port=resolved_hand_port,
-                camera_devices=camera_devices,
-                cameras=cameras,
-                ffmpeg=ffmpeg,
-            )
-            # The abandoned data_* dir may hold a camera pre-roll; its logs were
-            # copied above, so remove it. A user-supplied pre-existing dir is
-            # never deleted.
-            if not output_dir_preexisting:
-                shutil.rmtree(output_dir, ignore_errors=True)
-            log(
-                f"[INFO] 启动失败诊断：{failure_path}"
-                "（本次 data_* 目录已清理，预录 mkv 不保留）"
-            )
+            try:
+                failure_path = write_startup_failure(
+                    failure_dir,
+                    startup_error,
+                    started_at=session_started_at,
+                    cap_side=args.cap_side,
+                    pose_source=args.pose_source,
+                    pose_side=args.pose_side,
+                    pose_side_requested=pose_side_requested,
+                    hand_port=resolved_hand_port,
+                    camera_devices=camera_devices,
+                    cameras=ctx.active_cameras if ctx is not None else [],
+                    ffmpeg=ffmpeg,
+                )
+                log(f"[INFO] 启动失败诊断：{failure_path}")
+            except Exception as exc:  # pragma: no cover - diagnostics only
+                warn(f"写启动失败诊断失败：{exc}")
 
     return exit_code
 

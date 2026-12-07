@@ -24,6 +24,7 @@ Usage::
     python3.10 visualize.py <capture_dir>
     python3.10 visualize.py <capture_dir> --html
     python3.10 visualize.py <capture_dir> --html D:/viewer.html --no-quest
+    python3.10 visualize.py ../Recordings --html --open    # 全部生成，只打开最新一份
 
 The capture directory is the one printed as ``[INFO] 数据写入：...`` at the end
 of a run; it must contain ``data.h5`` and may contain ``manifest.json``.
@@ -2910,7 +2911,7 @@ boot();
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="把一次采集的 data.h5 渲染成自包含的 viewer.html",
+        description="把一次（或 Recordings 下全部）采集的 data.h5 渲染成自包含的 viewer.html",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("capture", type=Path, help="采集目录（含 data.h5）")
@@ -2998,7 +2999,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="ffmpeg 5+ 路径（默认读 $FFMPEG，再找 PATH）",
     )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="批量生成后，用 xdg-open 只打开最近一次采集的 viewer.html",
+    )
     return parser
+
+
+def resolve_captures(root: Path) -> list[Path]:
+    """Recording dirs to render, newest ``data.h5`` first.
+
+    A single capture dir (``root/data.h5``) is returned as-is; a recordings
+    root such as ``Recordings/`` is expanded to its ``data_*`` children.
+    """
+    if (root / "data.h5").is_file():
+        return [root]
+    found = [
+        path
+        for path in root.iterdir()
+        if path.is_dir() and (path / "data.h5").is_file()
+    ]
+    found.sort(
+        key=lambda path: (path / "data.h5").stat().st_mtime,
+        reverse=True,
+    )
+    return found
+
+
+def open_path(path: Path) -> None:
+    """Open a file with the desktop default (Linux xdg-open)."""
+    try:
+        subprocess.run(["xdg-open", str(path)])
+    except OSError as exc:
+        print(f"[警告] 无法打开 {path}：{exc}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3037,30 +3071,72 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[错误] {exc}", file=sys.stderr)
             return 2
 
-    try:
-        payload = collect_payload(
-            root,
-            max_points=max(16, args.max_points),
-            dist_frames=max(16, args.dist_frames),
-            with_quest=not args.no_quest,
-            quest_alignment=args.quest_align,
-            quest_clock_report=clock_report,
-            with_dist_arrows=not args.no_dist_arrows,
+    captures = resolve_captures(root)
+    if not captures:
+        print(
+            f"[错误] {root} 下没有 data.h5"
+            "（给单个采集目录，或 Recordings 根目录都行）",
+            file=sys.stderr,
         )
-    except ValueError as exc:
-        print(f"[错误] {exc}", file=sys.stderr)
+        return 2
+    if args.html and len(captures) > 1:
+        print(
+            "[错误] 批量模式不支持指定 --html PATH；"
+            "每份数据会写到各自目录的 viewer.html",
+            file=sys.stderr,
+        )
         return 2
 
-    if args.html is not None:
-        out_path = Path(args.html) if args.html else (root / "viewer.html")
+    def make_payload(capture_dir: Path) -> dict[str, Any] | None:
+        try:
+            return collect_payload(
+                capture_dir,
+                max_points=max(16, args.max_points),
+                dist_frames=max(16, args.dist_frames),
+                with_quest=not args.no_quest,
+                quest_alignment=args.quest_align,
+                quest_clock_report=clock_report,
+                with_dist_arrows=not args.no_dist_arrows,
+            )
+        except ValueError as exc:
+            print(f"[错误] {capture_dir}: {exc}", file=sys.stderr)
+            return None
+
+    # Window mode can only show one run; in a batch root that is the newest.
+    if args.html is None:
+        target = captures[0]
+        if len(captures) > 1:
+            print(
+                f"[提示] 批量目录下窗口模式只开最近一次：{target}",
+                file=sys.stderr,
+            )
+        payload = make_payload(target)
+        if payload is None:
+            return 2
+        return run_window(payload, target, snapshot=args.save_png)
+
+    latest_out: Path | None = None
+    rendered = 0
+    for capture_dir in captures:
+        payload = make_payload(capture_dir)
+        if payload is None:
+            continue
+        out_path = Path(args.html) if args.html else (capture_dir / "viewer.html")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if args.video:
             prepare_videos(payload, out_path.parent, args)
         write_viewer(payload, out_path)
         report_html(payload, out_path)
-        return 0
+        if latest_out is None:
+            latest_out = out_path
+        rendered += 1
 
-    return run_window(payload, root, snapshot=args.save_png)
+    if rendered == 0:
+        return 2
+    print(f"共生成 {rendered} 份 viewer.html；最近一次：{windows_path(latest_out)}")
+    if args.open and latest_out is not None:
+        open_path(latest_out)
+    return 0
 
 
 def prepare_videos(payload: dict[str, Any], out_dir: Path, args: Any) -> None:

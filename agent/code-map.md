@@ -15,9 +15,10 @@
 | 改采集输出位置 | `capture/collect_cap.py` | `DEFAULT_OUTPUT_ROOT`(:91) | `--help` 看默认值，跑一次采集确认目录落在新位置；`Paxini-Align` 的批量默认路径是 `../Recordings`，挪了要一起说 |
 | 单只手套左右手选择 | `capture/collect_cap.py` | `HAND_SIDES`、`build_parser()`、`resolve_pose_side()`(:1622)、`main()` | `selftest` 的 "手别选择" 组 |
 | 启动失败诊断 | `capture/collect_cap.py` | `write_startup_failure()`(:2313)、`main()` 的 `finally` | `selftest` 的 "启动失败工件" 组 |
-| 采集主循环节拍 | `capture/collect_cap.py` | `pump_and_record()`(:2073) | 跑一次采集看 `manifest.row_mismatch` |
-| **启动闸门（待机 + 按键）** | `capture/collect_cap.py` | `StartGate`、`SelectedPoseWatch`、`read_start_key()`、`wait_for_camera_first_frames()`、`main()` 启动段 | `selftest` 的「启动闸门与位姿冻结」；真机看 `manifest.session` / `quest.standby_samples_discarded` |
-| **三源起停与运行期检查** | `capture/collect_cap.py` | `RuntimeMonitor`、`abort_recording()`、`main()` 启动段 | `selftest` 的「三源运行期检查」+「启动闸门与位姿冻结」；真机看 manifest `runtime.abort_reason` |
+| 采集主循环节拍 | `capture/collect_cap.py` | `pump_and_record()`、`SegmentControl`、`ControllerControl` | `selftest` 的「多段按键控制」「手柄按键控制」「多段停止」；真机看 `manifest.row_mismatch` |
+| **启动闸门（待机 + 空格/手柄开段）** | `capture/collect_cap.py` | `StartGate`、`KeyReader`、`ControllerControl`、`SelectedPoseWatch`、`resolve_control_side()`、`main()` 待机段 | `selftest` 的「启动闸门与位姿冻结」「手柄侧解析」；真机看 `manifest.session` / `quest.standby_samples_discarded` |
+| **多段循环（每段相机 + 收尾/作废）** | `capture/collect_cap.py` | `run_segment()`、`create_segment_cameras()`、`prime_startup_buffers()`、`drain_queued()`、`finalize_segment()`、`main()` 段循环 | `selftest` 的「多段按键控制」「多段停止」；真机按 README §10.2 多段清单 |
+| **三源起停与运行期检查** | `capture/collect_cap.py` | `RuntimeMonitor`、`abort_recording()`、`main()` 段循环 | `selftest` 的「三源运行期检查」+「启动闸门与位姿冻结」；真机看 manifest `runtime.abort_reason` |
 | 相机出帧检查（0.5 Hz） | `capture/collect_cap.py` + `camera_ffmpeg.py` | `RuntimeMonitor._check_frames()`、`progress_signal()`(:487) | `selftest` 首帧宽限 / 停滞 / 未配置三组 |
 | 回调线程入队 | `capture/collect_cap.py` | `snapshot_cap_frame()`(:316) | 只做拷贝，别在这里写盘 |
 | 批量落盘策略 | `capture/collect_cap.py` | `Hdf5Recorder.write_cap()`(:702)、`flush_cap()`(:724) / `_flush_cap_locked()`、`FLUSH_ROWS`(:160) | flush 时机影响中途读文件的结果 |

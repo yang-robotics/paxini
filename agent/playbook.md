@@ -26,12 +26,16 @@ python3.10 capture/collect_cap.py --cap-side right --start-pc-service
 #    没头显时把 --start-pc-service 换成 --no-quest
 ```
 
-启动后**先等「准备完毕」再按任意键**：待机期 Quest/手套的样本不会落盘，相机已经在录
-（预录 1–2.5 s）。非 TTY/自动化加 `--no-wait`。`--duration` 从按键开始计时。
+启动后**先等「准备完毕」再按开始键开始第 1 段**（空格，或未用手柄的 `X`/`A`）：
+按键后才起相机、等首帧（1–2.5 s），然后建 `data.h5`；待机期和相机预热期的 Quest/手套
+样本不会落盘。再按开始键结束本段回待机；作废键（`d` 或手柄 `Y`/`B`）连按两次作废本段；
+中止键（`Ctrl+C` 或 `left_menu`/`right_menu`）结束整场。手柄默认用未作位姿源的那只
+（`--control-side` 可改），键盘在有终端时仍作后备。非 TTY 有 Quest 就用手柄；`--no-quest`
+时加 `--no-wait`（自动开始且只采一段）。`--duration` 是**每段**上限，不是整场。
 
-**成功判据**：结束时会打印 `verify.row_mismatch` 为空。非空说明某组数据集首维与
+**成功判据**：每段结束时会打印 `verify.row_mismatch` 为空。非空说明某组数据集首维与
 自己的行数不一致，这个文件能打开但按行取数会整体错位。另看
-`manifest.session.started_at`（按键）与 `manifest.quest.first_sequence`（不是 1 是正常的，
+`manifest.session.started_at`（本段开始）与 `manifest.quest.first_sequence`（不是 1 是正常的，
 poller 在待机期已经计数）。
 
 产物在 `Paxini-Cap/Recordings/data_<YYYYMMDD>_<n>/`（在 `Cap_Quest` 下看是 `../Recordings/`）。
@@ -70,7 +74,7 @@ python3.10 ../Paxini-Align/align_capture.py <录制目录> \
 1. 改 `capture/collect_cap.py` 的 `CAP_DATASETS`（手套侧）或 `_quest_layout()`
    （Quest 侧），同时把 `format_version` 从 5 加一
 2. 改 `DOC/HDF5结构说明.md` 的字段表 + 版本变更表（**定点修改，不要整份重写**）
-3. 在 `selftest/selftest.py` 加一条用例，跑通 207→208 项（当前 Cap 208、Align 48）
+3. 在 `selftest/selftest.py` 加一条用例，跑通（当前 Cap 241、Align 48）
 
 漏第 3 步的后果：下次别人改坏这个字段，没人发现。
 

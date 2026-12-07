@@ -265,22 +265,27 @@ class QuestAdb:
         prefixes = self.local_ipv4_prefixes()
         return not prefixes or any(ip.startswith(prefix) for prefix in prefixes)
 
-    def wireless_candidates(self, saved_ip: str | None) -> list[tuple[str, int]]:
-        """Connect endpoints worth trying, saved IP first, then the legacy port."""
+    def wireless_candidates(
+        self,
+        saved_ips: Sequence[str] | None,
+    ) -> list[tuple[str, int]]:
+        """Connect endpoints worth trying, saved IPs first, then the legacy port."""
         services = self.mdns_services()
+        saved = list(saved_ips or [])
         candidates: list[tuple[str, int]] = []
         for host, port in services["connect"]:
-            if saved_ip and host == saved_ip:
+            if host in saved:
                 candidates.append((host, port))
         for host, port in services["connect"]:
             if (host, port) not in candidates:
                 candidates.append((host, port))
-        # Only try the old fixed port when the saved IP is on a local subnet; a
+        # Only try the old fixed port when a saved IP is on a local subnet; a
         # stale IP from another network would otherwise stall for the full timeout.
-        if saved_ip and self.ip_on_local_network(saved_ip):
-            legacy = (saved_ip, self.adb_port)
-            if legacy not in candidates:
-                candidates.append(legacy)
+        for ip in saved:
+            if self.ip_on_local_network(ip):
+                legacy = (ip, self.adb_port)
+                if legacy not in candidates:
+                    candidates.append(legacy)
         return candidates
 
     def connect_wireless_candidate(
@@ -293,7 +298,7 @@ class QuestAdb:
         serial = f"{host}:{port}"
         if self.state(serial) == "device":
             log(f"[INFO] 复用无线 ADB：{serial}")
-            self._save_ip(host)
+            self._save_ip(host, serial)
             return serial
         log(f"[INFO] 尝试无线 ADB：{serial}")
         try:
@@ -304,14 +309,14 @@ class QuestAdb:
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline and not STOP_EVENT.is_set():
             if self.state(serial) == "device":
-                self._save_ip(host)
+                self._save_ip(host, serial)
                 return serial
             time.sleep(0.5)
         return None
 
     def pair_and_connect(
         self,
-        saved_ip: str | None = None,
+        saved_ips: Sequence[str] | None = None,
         ask: Callable[[str], str] = interactive_ask,
     ) -> str:
         """Connect over wireless ADB, pairing only when the headset asks for it.
@@ -320,22 +325,23 @@ class QuestAdb:
         the code comes from the headset screen; ports are discovered over mDNS
         and only asked for when mDNS exposes nothing.
         """
+        saved = list(saved_ips or [])
         for serial, state in self.devices().items():
             if state == "device" and is_wireless_serial(serial):
                 ip = serial.rsplit(":", 1)[0] if ":" in serial else self.detect_quest_ip(serial)
                 if ip:
-                    self._save_ip(ip)
+                    self._save_ip(ip, serial)
                 log(f"[INFO] 复用已连接的无线 ADB：{serial}")
                 return serial
 
-        for host, port in self.wireless_candidates(saved_ip):
+        for host, port in self.wireless_candidates(saved):
             serial = self.connect_wireless_candidate(host, port)
             if serial is not None:
                 return serial
 
         pairing = list(self.mdns_services()["pairing"])
-        if saved_ip:
-            pairing.sort(key=lambda item: item[0] != saved_ip)
+        if saved:
+            pairing.sort(key=lambda item: 0 if item[0] in saved else 1)
         if pairing:
             host, port = pairing[0]
             log(f"[INFO] 发现 Quest 配对服务：{host}:{port}")
@@ -372,7 +378,7 @@ class QuestAdb:
         log("[INFO] 配对成功，等待无线 ADB 端口就绪 ...")
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline and not STOP_EVENT.is_set():
-            for candidate_host, candidate_port in self.wireless_candidates(host):
+            for candidate_host, candidate_port in self.wireless_candidates([host]):
                 serial = self.connect_wireless_candidate(candidate_host, candidate_port)
                 if serial is not None:
                     return serial
@@ -419,7 +425,7 @@ class QuestAdb:
         self._ensure_app(serial)
         self._launch_app(serial)
         if ip:
-            self._save_ip(ip)
+            self._save_ip(ip, serial)
         return QuestSetup(serial=serial, ip=ip, wireless=True, package=self.package)
 
     def shell(self, serial: str, *command: str, check: bool = True) -> str:
@@ -465,12 +471,15 @@ class QuestAdb:
         self,
         requested_serial: str | None,
         requested_ip: str | None,
-        saved_ip: str | None,
+        saved_ips: Sequence[str] | None,
         allow_usb_only: bool,
         keep_usb_adb: bool = False,
         prefer_wireless: bool = False,
     ) -> QuestSetup:
         devices = self.devices()
+        saved = list(saved_ips or [])
+        if requested_ip and requested_ip not in saved:
+            saved.insert(0, requested_ip)
         if prefer_wireless and requested_serial is None:
             usb_present = any(
                 ":" not in serial and state == "device"
@@ -479,7 +488,7 @@ class QuestAdb:
             services = self.mdns_services()
             wireless_visible = bool(
                 requested_ip
-                or self.ip_on_local_network(saved_ip)
+                or any(self.ip_on_local_network(ip) for ip in saved)
                 or services["connect"]
                 or services["pairing"]
             )
@@ -487,7 +496,7 @@ class QuestAdb:
             # block on a pairing prompt: the cable already works.
             if wireless_visible or not usb_present:
                 try:
-                    serial = self.pair_and_connect(saved_ip or requested_ip)
+                    serial = self.pair_and_connect(saved)
                 except QuestSetupError as exc:
                     warn(f"无线 ADB 未连上：{exc}")
                 else:
@@ -507,7 +516,7 @@ class QuestAdb:
                 self._ensure_app(requested_serial)
                 self._launch_app(requested_serial)
                 ip = requested_serial.rsplit(":", 1)[0]
-                self._save_ip(ip)
+                self._save_ip(ip, requested_serial)
                 return QuestSetup(
                     serial=requested_serial,
                     ip=ip,
@@ -544,24 +553,28 @@ class QuestAdb:
             for serial, state in devices.items()
             if state != "device"
         }
-        candidate_ip = requested_ip or saved_ip
-        if candidate_ip:
+        # No connected device at all: try every known IP (requested first, then
+        # saved), each with a short timeout so one stale IP cannot stall the
+        # whole run. Only the requested IP is tried off-subnet; saved IPs are
+        # limited to the local network.
+        fallback_ips: list[str] = []
+        for candidate_ip in saved:
+            if candidate_ip == requested_ip or self.ip_on_local_network(candidate_ip):
+                if candidate_ip not in fallback_ips:
+                    fallback_ips.append(candidate_ip)
+        for candidate_ip in fallback_ips:
             log(f"[INFO] 尝试使用 Quest IP：{candidate_ip}")
-            try:
-                serial = self.connect_wireless(candidate_ip)
-                self._ensure_app(serial)
-                self._launch_app(serial)
-                self._save_ip(candidate_ip)
-                return QuestSetup(
-                    serial=serial,
-                    ip=candidate_ip,
-                    wireless=True,
-                    package=self.package,
-                )
-            except QuestSetupError as exc:
-                if not usb:
-                    details = f"\n当前设备状态：{problem_states}" if problem_states else ""
-                    raise QuestSetupError(f"{exc}{details}") from exc
+            serial = self.connect_wireless_candidate(candidate_ip, self.adb_port)
+            if serial is None:
+                continue
+            self._ensure_app(serial)
+            self._launch_app(serial)
+            return QuestSetup(
+                serial=serial,
+                ip=candidate_ip,
+                wireless=True,
+                package=self.package,
+            )
 
         if problem_states:
             raise QuestSetupError(
@@ -609,6 +622,7 @@ class QuestAdb:
         # 保留，Quest 跟踪数据仍通过局域网发送到 PC Service。
         if keep_usb_adb and not requested_ip:
             if ip:
+                self._save_ip(ip, serial)
                 log(
                     f"[INFO] 保留 USB ADB，Quest Wi-Fi IP={ip}；"
                     "跟踪数据仍通过局域网发送"
@@ -651,7 +665,7 @@ class QuestAdb:
         )
         time.sleep(1.0)
         wireless_serial = self.connect_wireless(ip)
-        self._save_ip(ip)
+        self._save_ip(ip, wireless_serial)
         ask_to_unplug()
         return QuestSetup(
             serial=wireless_serial,
@@ -729,11 +743,45 @@ class QuestAdb:
             "继续等待 PC Service 收到 Quest 数据。"
         )
 
-    @staticmethod
-    def _save_ip(ip: str) -> None:
+    def _save_ip(self, ip: str, serial: str | None = None) -> None:
+        """Remember a device's Wi-Fi IP, keyed by its hardware serial.
+
+        The cache is per device so a Quest 3 and a Quest 3S each keep their own
+        IP. A USB ADB serial is usually already the hardware serial; for a
+        wireless session we read ``ro.serialno`` through the device.
+        """
+        serialno: str | None = None
+        model: str | None = None
+        if serial:
+            try:
+                serialno = (
+                    self.shell(serial, "getprop", "ro.serialno", check=False)
+                    .strip()
+                    or None
+                )
+                model = (
+                    self.shell(serial, "getprop", "ro.product.model", check=False)
+                    .strip()
+                    or None
+                )
+            except QuestSetupError:
+                serialno = None
+        key = serialno or serial or ip
+        store = _read_ip_store()
+        entry = store.get(key, {})
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["ip"] = ip
+        entry["updated"] = time.time()
+        if model:
+            entry["model"] = model
+        store[key] = entry
         try:
-            DEFAULT_IP_FILE.write_text(f"{ip}\n", encoding="utf-8")
-            log(f"[INFO] Quest IP 已保存到 {DEFAULT_IP_FILE}")
+            DEFAULT_IP_FILE.write_text(
+                json.dumps(store, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            log(f"[INFO] Quest IP 已保存：{key} -> {ip}")
         except OSError as exc:
             warn(f"无法保存 Quest IP：{exc}")
 
@@ -758,14 +806,43 @@ def find_adb(argument: str | None) -> str:
     return adb
 
 
-def saved_quest_ip() -> str | None:
-    """Return the last successfully used Quest Wi-Fi IP, if it was saved."""
+def _read_ip_store() -> dict[str, Any]:
+    """Read the per-device IP cache (JSON), migrating the old single-IP file."""
     if not DEFAULT_IP_FILE.is_file():
-        return None
+        return {}
     try:
-        return DEFAULT_IP_FILE.read_text(encoding="utf-8").strip() or None
+        text = DEFAULT_IP_FILE.read_text(encoding="utf-8").strip()
     except OSError:
-        return None
+        return {}
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+    # Legacy format: one IP per line.
+    ip = text.splitlines()[0].split()[0]
+    return {"__legacy__": {"ip": ip}}
+
+
+def saved_quest_ips() -> list[str]:
+    """All previously used Quest Wi-Fi IPs, deduplicated, most recent first."""
+    store = _read_ip_store()
+    ordered = sorted(
+        store.items(),
+        key=lambda item: item[1].get("updated", 0.0)
+        if isinstance(item[1], dict)
+        else 0.0,
+        reverse=True,
+    )
+    ips: list[str] = []
+    for _key, entry in ordered:
+        ip = entry.get("ip") if isinstance(entry, dict) else None
+        if ip and ip not in ips:
+            ips.append(str(ip))
+    return ips
 
 
 def make_adapter(args: argparse.Namespace) -> QuestAdb:
@@ -788,7 +865,7 @@ def prepare_quest(
     return adapter.choose_device(
         requested_serial=args.serial,
         requested_ip=args.quest_ip,
-        saved_ip=saved_quest_ip(),
+        saved_ips=saved_quest_ips(),
         allow_usb_only=args.allow_usb_only,
         keep_usb_adb=keep_usb_adb,
         prefer_wireless=prefer_wireless,
@@ -1304,7 +1381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.pair:
             adapter = make_adapter(args)
             adapter.start_server()
-            serial = adapter.pair_and_connect(saved_quest_ip())
+            serial = adapter.pair_and_connect(saved_quest_ips())
             log(f"[INFO] 无线 ADB 已连接：{serial}")
             return 0
 

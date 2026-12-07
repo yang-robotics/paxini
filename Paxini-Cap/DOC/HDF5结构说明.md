@@ -240,16 +240,16 @@ V4L2 驱动在每次出帧的 `v4l2_buffer.flags` 里声明时钟类型（`TIMES
 | 属性                             | 内容                                                                            |
 | ------------------------------ | ----------------------------------------------------------------------------- |
 | `format_version`               | 结构版本，当前 `5`                                                                   |
-| `started_at` / `ended_at`      | **按键开始**的本地时区 ISO 时间 / manifest 写出时刻                                   |
-| `session`                      | 按键时刻 `started_at` / `started_unix_ns` / `started_monotonic_ns`、`ready_wait_s`、`key_wait_s`、`auto_start`、待机丢弃数 |
+| `started_at` / `ended_at`      | **本段开始**（相机首帧后创建 `data.h5`）的本地时区 ISO 时间 / manifest 写出时刻         |
+| `session`                      | `run_id`（一次进程内所有段共用）、`segment_index`（从 1 开始）、`segment_mode`（`multi` / `auto`）、按键时刻 `key_at` / `key_unix_ns`、本段开始 `started_at` / `started_unix_ns` / `started_monotonic_ns`、`process_started_at`、`ready_wait_s`、`key_wait_s`、`camera_warmup_s`、`auto_start`、`standby`（按键前丢弃数）、`camera_startup`（按键后相机预热期丢弃数）、`control`（`source`=`controller`/`keyboard`、`side`、`start_button`/`discard_button`/`abort_button`） |
 | `rows` / `quest_rows`          | `N` / `Q`（都不含待机期）                                                             |
 | `actual_rate_hz`               | 按首末帧单调钟跨度算的实际频率                                                               |
-| `duration_s` / `sample_span_s` | 从按键算起的墙钟耗时 / 手套首末帧跨度                                                        |
+| `duration_s` / `sample_span_s` | 从本段开始算起的墙钟耗时（含收尾）/ 手套首末帧跨度                                           |
 | `alignment`                    | 固定为 `none (raw per-source timestamps only)`                                   |
 | `pose`                         | 主位姿来源、分量顺序、坐标系说明                                                              |
-| `hand`                         | 单只手套手别 `side`、Quest 请求手别 `pose_side_requested`、串口、SN、SDK/固件版本、故障、回调耗时、队列溢出、`standby_frames_discarded` |
-| `quest`                        | `enabled`、`errors`、`timestamp_source`（`sdk_provided + host_receive`）、`timestamp_fields`、`host_receive_fields`、`rows`、`valid_rows`（已写入行里的有效行）、`first_sequence` / `last_sequence`、`standby_samples_discarded`、`first/last_host_unix_ns`、`first/last_host_monotonic_ns`、`selected_pose`（判据、待机/运行期变化、`stale_max_s`、`stale_warnings`）、`samples_dropped`、`poller_alive`、轮询次数与 `poller_overruns` |
-| `cameras`                      | `backend`（固定 `linux`）、每路设备节点、帧数、分辨率、实际 fps、时间窗、错误、`first_frame_s`（`camera.start()`→首帧）、`pre_roll_s`（首帧→按键）、`duplicate_timestamps`（相邻同戳帧数，Align 去重） |
+| `hand`                         | 单只手套手别 `side`、Quest 请求手别 `pose_side_requested`、串口、SN、SDK/固件版本、故障、回调耗时、队列溢出、`standby_frames_discarded`、`startup_frames_discarded` |
+| `quest`                        | `enabled`、`errors`、`timestamp_source`（`sdk_provided + host_receive`）、`timestamp_fields`、`host_receive_fields`、`rows`、`valid_rows`（已写入行里的有效行）、`first_sequence` / `last_sequence`、`standby_samples_discarded`、`startup_samples_discarded`、`first/last_host_unix_ns`、`first/last_host_monotonic_ns`、`selected_pose`（判据、待机/运行期变化、`stale_max_s`、`stale_warnings`）、`samples_dropped`、`poller_alive`、轮询次数与 `poller_overruns` |
+| `cameras`                      | `backend`（固定 `linux`）、每路设备节点、帧数、分辨率、实际 fps、时间窗、错误、`first_frame_s`（`camera.start()`→首帧）、`pre_roll_s`（首帧→本段开始；相机预热，通常几十毫秒）、`duplicate_timestamps`（相邻同戳帧数，Align 去重） |
 | `runtime`                      | `abort_reason`（中止原因，正常结束为 null）、`configured_sources`、检查频率与停滞阈值（含 `quest_valid_*`、`quest_pose_*`）、`camera_stalls`、`glove_stalls` |
 | `verify`                       | 行数自检结果（`row_mismatch` 必须为空）                                                   |
 | `env`                          | python / numpy / h5py / ffmpeg 版本                                             |
@@ -351,6 +351,11 @@ cameras/right_cam0      row 0
 | 1（废弃） | 采集时就做最近邻配对，`quest` 与 `cap` 同为 N 行 |
 
 读旧文件的老脚本在新文件上会直接 `KeyError`，不会有静默错误。
+
+**2026-12-02 多段采集**只增加了 `manifest` / `meta.session` 的字段（`run_id`、
+`segment_index`、`camera_startup`、`startup_*_discarded` 等），`cap/` 与 `quest/` 的
+数据集布局没有变，所以 `format_version` 仍是 **5**；旧读取方忽略新字段即可。一次进程
+可以写多个 `data_*` 目录，每个 `data.h5` 仍是独立的一份采集，段与段之间不做拼接。
 
 对齐逻辑本身没有删除，只是搬到下游处理工程（现有 `Paxini-Align/`）。那边需要的
 输入这里都有：`cap` 的两个 SDK 时间戳、`quest` 的四个 SDK 时间戳 + 两列主机接收时刻、`cameras` 的墙钟。
