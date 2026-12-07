@@ -3,8 +3,11 @@
 采集输出目录。**这些数据不入库**（`.gitignore` 里只有本文件被放行），全部由
 `Cap_Quest/capture/collect_cap.py` 写入，默认位置就是这里。
 
-一份采集是一个 `data_<YYYYMMDD>_<序号>/` 目录，结构见
-[`../DOC/HDF5结构说明.md`](../DOC/HDF5结构说明.md)。
+一份采集（**一段**）是一个 `data_<YYYYMMDD>_<序号>/` 目录，结构见
+[`../DOC/HDF5结构说明.md`](../DOC/HDF5结构说明.md)。2026-12-02 起一次
+`collect_cap.py` 进程可以连续录多段：每段仍是独立目录、独立 `data.h5` / `manifest.json` /
+`cameras/*.mkv`；同一场会话的段用 `manifest.session.run_id` 和 `segment_index` 关联，
+下游 Align、visualize、上传脚本仍逐目录处理。
 
 ## 当前内容
 
@@ -133,5 +136,6 @@ pip install modelscope
 
 ## 新增采集
 
-不需要手动建目录：`collect_cap.py` 会按当天序号自动递增。要指定位置用
-`--output-dir`，但注意 `align_capture.py` 的默认批量路径是 `../Recordings`。
+不需要手动建目录：`collect_cap.py` 会按当天序号自动递增。`--output-dir` 只用于
+`--no-wait` 的单段采集（交互多段会按段自动编号）；`align_capture.py` 的默认批量路径
+是 `../Recordings`。段内按两次 `d` 作废会删除该段目录，序号可能被下一次采集复用。

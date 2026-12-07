@@ -8,20 +8,21 @@
 
 | 任务 | 文件 | 具体位置 | 怎么验 |
 |---|---|---|---|
-| 增删 HDF5 数据集 | `capture/collect_cap.py` | `CAP_DATASETS`(:1203) | `selftest` + 同步 `DOC/HDF5结构说明.md` |
-| 改 `quest/` 的列 | `capture/collect_cap.py` | `_quest_layout()`(:1309) | `selftest` 的 "Quest 行" 组 |
-| 加命令行参数 | `capture/collect_cap.py` | `build_parser()`(:1971) | `--help` 对照 + 补 `cap_config.yaml` |
-| 改配置加载/优先级 | `capture/collect_cap.py` | `load_config_file()`(:2399)、`apply_config()`(:2428) | `selftest` 的 "配置" 组 |
-| 改采集输出位置 | `capture/collect_cap.py` | `DEFAULT_OUTPUT_ROOT`(:122) | `--help` 看默认值，跑一次采集确认目录落在新位置；`Paxini-Align` 的批量默认路径是 `../Recordings`，挪了要一起说 |
-| 单只手套左右手选择 | `capture/collect_cap.py` | `HAND_SIDES`、`build_parser()`、`resolve_pose_side()`(:2259)、`main()` | `selftest` 的 "手别选择" 组 |
-| 启动失败诊断 | `capture/collect_cap.py` | `write_startup_failure()`(:2313)、`main()` 的 `finally` | `selftest` 的 "启动失败工件" 组 |
-| 采集主循环节拍 | `capture/collect_cap.py` | `pump_and_record()`(:2901) | 跑一次采集看 `manifest.row_mismatch` |
-| **启动闸门（待机 + 按键）** | `capture/collect_cap.py` | `StartGate`(:732)、`SelectedPoseWatch`(:509)、`read_start_key()`(:670)、`wait_for_camera_first_frames()`(:623)、`main()` 启动段 | `selftest` 的「启动闸门与位姿冻结」；真机看 `manifest.session` / `quest.standby_samples_discarded` |
-| **三源起停与运行期检查** | `capture/collect_cap.py` | `RuntimeMonitor`(:2674)、`abort_recording()`(:230)、`main()` 启动段 | `selftest` 的「三源运行期检查」+「启动闸门与位姿冻结」；真机看 manifest `runtime.abort_reason` |
-| 相机出帧检查（0.5 Hz） | `capture/collect_cap.py` + `camera_ffmpeg.py` | `RuntimeMonitor._check_frames()`(:2856)、`progress_signal()`(:487) | `selftest` 首帧宽限 / 停滞 / 未配置三组 |
-| 回调线程入队 | `capture/collect_cap.py` | `snapshot_cap_frame()`(:386) | 只做拷贝，别在这里写盘 |
-| 批量落盘策略 | `capture/collect_cap.py` | `Hdf5Recorder.write_cap()`(:1373)、`flush_cap()`(:1412) / `_flush_cap_locked()`、`FLUSH_ROWS`(:199) | flush 时机影响中途读文件的结果 |
-| 终止时落盘 | 同上 | `emergency_save()`(:1728)、`emergency_save_and_exit()`(:277) | `selftest` 的"收尾/紧急落盘"三项 |
+| 增删 HDF5 数据集 | `capture/collect_cap.py` | `CAP_DATASETS`(:1308) | `selftest` + 同步 `DOC/HDF5结构说明.md` |
+| 改 `quest/` 的列 | `capture/collect_cap.py` | `_quest_layout()`(:1414) | `selftest` 的 "Quest 行" 组 |
+| 加命令行参数 | `capture/collect_cap.py` | `build_parser()`(:2076) | `--help` 对照 + 补 `cap_config.yaml` |
+| 改配置加载/优先级 | `capture/collect_cap.py` | `load_config_file()`(:2545)、`apply_config()`(:2574) | `selftest` 的 "配置" 组 |
+| 改采集输出位置 | `capture/collect_cap.py` | `DEFAULT_OUTPUT_ROOT`(:123) | `--help` 看默认值，跑一次采集确认目录落在新位置；`Paxini-Align` 的批量默认路径是 `../Recordings`，挪了要一起说 |
+| 单只手套左右手选择 | `capture/collect_cap.py` | `HAND_SIDES`、`build_parser()`、`resolve_pose_side()`(:2385)、`main()` | `selftest` 的 "手别选择" 组 |
+| 启动失败诊断 | `capture/collect_cap.py` | `write_startup_failure()`(:2459)、`main()` 的 `finally` | `selftest` 的 "启动失败工件" 组 |
+| 采集主循环节拍 | `capture/collect_cap.py` | `pump_and_record()`、`SegmentControl`、`ControllerControl` | `selftest` 的「多段按键控制」「手柄按键控制」「多段停止」；真机看 `manifest.row_mismatch` |
+| **启动闸门（待机 + 空格/手柄开段）** | `capture/collect_cap.py` | `StartGate`、`KeyReader`、`ControllerControl`、`SelectedPoseWatch`、`resolve_control_side()`、`main()` 待机段 | `selftest` 的「启动闸门与位姿冻结」「手柄侧解析」；真机看 `manifest.session` / `quest.standby_samples_discarded` |
+| **多段循环（每段相机 + 收尾/作废）** | `capture/collect_cap.py` | `run_segment()`、`create_segment_cameras()`、`prime_startup_buffers()`、`drain_queued()`、`finalize_segment()`、`main()` 段循环 | `selftest` 的「多段按键控制」「多段停止」；真机按 README §10.2 多段清单 |
+| **三源起停与运行期检查** | `capture/collect_cap.py` | `RuntimeMonitor`、`abort_recording()`、`main()` 段循环 | `selftest` 的「三源运行期检查」+「启动闸门与位姿冻结」；真机看 manifest `runtime.abort_reason` |
+| 相机出帧检查（0.5 Hz） | `capture/collect_cap.py` + `camera_ffmpeg.py` | `RuntimeMonitor._check_frames()`、`progress_signal()`(:487) | `selftest` 首帧宽限 / 停滞 / 未配置三组 |
+| 回调线程入队 | `capture/collect_cap.py` | `snapshot_cap_frame()`(:401) | 只做拷贝，别在这里写盘 |
+| 批量落盘策略 | `capture/collect_cap.py` | `Hdf5Recorder.write_cap()`(:1478)、`flush_cap()`(:1517) / `_flush_cap_locked()`、`FLUSH_ROWS`(:211) | flush 时机影响中途读文件的结果 |
+| 终止时落盘 | 同上 | `emergency_save()`(:1833)、`emergency_save_and_exit()`(:289) | `selftest` 的"收尾/紧急落盘"三项 |
 
 **并发模型（改这里之前必读）**：`Hdf5Recorder` 用一把**非重入** `Lock` 串行化所有 HDF5
 写操作，因为看门狗与信号处理器会在主线程写入的过程中试图落盘。因此：
@@ -35,7 +36,7 @@
 | 相机出帧进度 | `capture/camera_ffmpeg.py` | `progress_signal()`(:487) | 兼容 `frame` / `out_time_us` / `total_size` |
 | 每帧时间戳回填 | `capture/camera_ffmpeg.py` | `probe_stream()`(:216) → `probe_frames()`(:176) | 采集后看 `cameras/*/timestamp_unix_ns` 是否单调 |
 | 设备枚举 | `capture/camera_ffmpeg.py` | `discover_video_nodes()`(:72) | `--list-devices` |
-| ffmpeg 路径解析 | `capture/collect_cap.py` + `camera_ffmpeg.py` | `resolve_ffmpeg()`(:2620)、`find_ffmpeg()`(:102) | `--list-devices --ffmpeg <路径>` 看打印的版本 |
+| ffmpeg 路径解析 | `capture/collect_cap.py` + `camera_ffmpeg.py` | `resolve_ffmpeg()`(:2766)、`find_ffmpeg()`(:102) | `--list-devices --ffmpeg <路径>` 看打印的版本 |
 | PC Service 启动 | `capture/quest3.py` | `pc_service_command()`、`maybe_start_pc_service()` | `selftest` 杂项；真机看 `RoboticsServiceProcess` 是否在跑 |
 | Quest 连接与样本 | `capture/quest3.py` | `XrtReader.collect_sample()` | `selftest` 的 "Quest 采集" 组 |
 | Quest 数据有效性 | `capture/collect_cap.py` | `quest_sample_is_valid()`、`SelectedPoseWatch`、`RuntimeMonitor._check_health()` | `selftest` 的三源运行期检查 + 启动闸门；看 `manifest.quest.valid_rows` / `manifest.quest.selected_pose` |

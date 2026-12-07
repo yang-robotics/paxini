@@ -20,12 +20,13 @@ ffmpeg: auto             # auto = 先读 $FFMPEG 再找 PATH；也可写绝对�
 # ---------------------------------------------------------------- Quest
 pose_source: controller  # controller / hand / head
 pose_side: auto          # auto=跟随 cap_side；left/right 可显式覆盖
+control_side: auto      # 用哪只手柄控制开始/结束/作废/中止；auto=位姿源对侧（head 回退左手）
 quest_rate: 120          # 主机轮询频率 Hz，不是头显推送频率
 quest_ready_samples: 10  # 连续多少条有效选定位姿才判就绪；静止不撤回，冻结只告警
 no_quest: false          # true = 只采手套与相机，quest 组写 NaN
 
 # ---------------------------------------------------------------- 启动
-no_wait: false           # true = 就绪后不等待按键，自动开始；非 TTY/自动化用
+no_wait: false           # true = 就绪后不等待按键，自动开始且只采一段；非 TTY/自动化用
 
 # ---------------------------------------------------------------- 体积与视图
 omit_distribution: false # true = 不写 10×119×3 分布力，体积降到几 MB/h

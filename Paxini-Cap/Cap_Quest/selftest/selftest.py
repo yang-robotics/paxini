@@ -52,18 +52,23 @@ from collect_cap import (
     CAP_SLOT_POINTS,
     CAP_SLOTS,
     STOP_EVENT,
+    ControllerControl,
     Hdf5Recorder,
     RuntimeMonitor,
+    SegmentControl,
     SelectedPoseWatch,
     StartGate,
     TimedSample,
     TimedStream,
     apply_config,
     build_parser,
+    drain_queued,
     load_config_file,
+    prime_startup_buffers,
     pump_and_record,
     quest_sample_is_valid,
     quest_sample_to_row,
+    resolve_control_side,
     resolve_ffmpeg,
     resolve_pose_side,
     snapshot_cap_frame,
@@ -86,6 +91,7 @@ from visualize import (
     clock_quality,
     collect_payload,
     prepare_videos,
+    resolve_captures,
     take_envelope,
     write_viewer,
 )
@@ -1461,7 +1467,7 @@ def test_wireless_adb() -> None:
                 )
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        def _save_ip(self, ip: str) -> None:
+        def _save_ip(self, ip: str, serial: str | None = None) -> None:
             self.saved_ip = ip
 
     adapter = FakeWireless()
@@ -1501,7 +1507,7 @@ def test_wireless_adb() -> None:
     result = chooser.choose_device(
         requested_serial=None,
         requested_ip=None,
-        saved_ip=None,
+        saved_ips=None,
         allow_usb_only=False,
         keep_usb_adb=True,
         prefer_wireless=True,
@@ -2116,6 +2122,358 @@ def test_quest_sequence_floor(tmp_root: Path) -> None:
     recorder.__exit__(None, None, None)
 
 
+
+
+
+
+
+
+
+
+def test_visualize_batch(tmp_root: Path) -> None:
+    """Batch playback: discover all recordings, newest data.h5 first."""
+    import os
+    import time
+
+    root = tmp_root / "Recordings"
+    (root / "data_20261201_1").mkdir(parents=True)
+    (root / "data_20261201_2").mkdir(parents=True)
+    (root / "_startup_failures").mkdir(parents=True)
+    (root / "data_20261201_1" / "data.h5").write_bytes(b"x")
+    (root / "data_20261201_2" / "data.h5").write_bytes(b"y")
+    now = time.time()
+    os.utime(root / "data_20261201_1" / "data.h5", (now - 100, now - 100))
+    os.utime(root / "data_20261201_2" / "data.h5", (now, now))
+
+    result = resolve_captures(root)
+    check("可视化/批量发现全部采集且最新优先",
+          [p.name for p in result] == ["data_20261201_2", "data_20261201_1"],
+          str([p.name for p in result]))
+    single = root / "data_20261201_1"
+    check("可视化/单目录原样返回", resolve_captures(single) == [single])
+    empty = tmp_root / "empty"
+    empty.mkdir()
+    check("可视化/无 data.h5 返回空", resolve_captures(empty) == [])
+
+
+def test_quest_ip_store(tmp_root: Path) -> None:
+    """Per-device IP cache: legacy migration and most-recent-first ordering."""
+    import json as _json
+
+    import quest3
+
+    ip_file = tmp_root / ".quest_ip"
+    old = quest3.DEFAULT_IP_FILE
+    quest3.DEFAULT_IP_FILE = ip_file
+    try:
+        ip_file.write_text("192.168.1.10\n", encoding="utf-8")
+        check("多设备IP/旧单IP文件迁移",
+              quest3.saved_quest_ips() == ["192.168.1.10"])
+        store = quest3._read_ip_store()
+        check("多设备IP/迁移保留 legacy 键",
+              store.get("__legacy__", {}).get("ip") == "192.168.1.10")
+
+        ip_file.write_text(
+            _json.dumps({
+                "AAA": {"ip": "192.168.1.11", "updated": 1000.0},
+                "BBB": {"ip": "192.168.1.12", "updated": 1010.0},
+            }),
+            encoding="utf-8",
+        )
+        check("多设备IP/最新优先",
+              quest3.saved_quest_ips() == ["192.168.1.12", "192.168.1.11"])
+    finally:
+        quest3.DEFAULT_IP_FILE = old
+
+
+def test_resolve_control_side() -> None:
+    """Control controller defaults to the controller opposite the pose side."""
+    check("手柄控制/auto 右手位姿对侧为左",
+          resolve_control_side("controller", "right", "auto") == "left")
+    check("手柄控制/auto 左手位姿对侧为右",
+          resolve_control_side("controller", "left", "auto") == "right")
+    check("手柄控制/head 源回退左手",
+          resolve_control_side("head", "right", "auto") == "left")
+    check("手柄控制/显式覆盖",
+          resolve_control_side("controller", "right", "right") == "right")
+
+
+def test_controller_control() -> None:
+    """Edge-triggered button control: start/stop, discard, abort."""
+    import collect_cap
+
+    left = ControllerControl("left")
+    check("手柄控制/左键映射",
+          left.start_button == "X" and left.discard_button == "Y"
+          and left.abort_button == "left_menu")
+    right = ControllerControl("right")
+    check("手柄控制/右键映射",
+          right.start_button == "A" and right.discard_button == "B"
+          and right.abort_button == "right_menu")
+
+    # A button already held when observation starts is only a baseline.
+    c = ControllerControl("left")
+    check("手柄控制/已按住只当基线",
+          c.observe({"buttons": {"X": True, "Y": False, "left_menu": False}}) == set())
+    check("手柄控制/松开不触发",
+          c.observe({"buttons": {"X": False, "Y": False, "left_menu": False}}) == set())
+    check("手柄控制/按下触发一次",
+          c.observe({"buttons": {"X": True, "Y": False, "left_menu": False}}) == {"X"})
+    check("手柄控制/按住不重复",
+          c.observe({"buttons": {"X": True, "Y": False, "left_menu": False}}) == set())
+
+    # SegmentControl routing: start button ends the segment.
+    stop = threading.Event()
+    seg = SegmentControl(stop, None, controller=ControllerControl("left"))
+    seg.observe({"buttons": {"X": False, "Y": False, "left_menu": False}})
+    seg.observe({"buttons": {"X": True, "Y": False, "left_menu": False}})
+    check("手柄控制/开始键结束本段",
+          stop.is_set() and not seg.discard_requested)
+
+    # Abort button sets both the segment stop and the session stop.
+    collect_cap.STOP_EVENT.clear()
+    stop2 = threading.Event()
+    seg2 = SegmentControl(stop2, None, controller=ControllerControl("left"))
+    seg2.observe({"buttons": {"X": False, "Y": False, "left_menu": False}})
+    seg2.observe({"buttons": {"X": False, "Y": False, "left_menu": True}})
+    check("手柄控制/menu 中止本段并退出整场",
+          collect_cap.STOP_EVENT.is_set() and stop2.is_set())
+    collect_cap.STOP_EVENT.clear()
+
+    # Discard needs two deliberate presses with a gap.
+    now = [0.0]
+    stop3 = threading.Event()
+    seg3 = SegmentControl(
+        stop3, None, controller=ControllerControl("left"),
+        clock=lambda: now[0],  # type: ignore[arg-type]
+    )
+    seg3.observe({"buttons": {"X": False, "Y": False, "left_menu": False}})
+    now[0] += 0.5
+    seg3.observe({"buttons": {"X": False, "Y": True, "left_menu": False}})
+    check("手柄控制/作废一次只进入确认态",
+          not stop3.is_set() and seg3.discard_armed_at is not None)
+    now[0] += 0.4
+    seg3.observe({"buttons": {"X": False, "Y": True, "left_menu": False}})
+    check("手柄控制/作废按住不确认", not seg3.discard_requested)
+    seg3.observe({"buttons": {"X": False, "Y": False, "left_menu": False}})
+    now[0] += 0.4
+    seg3.observe({"buttons": {"X": False, "Y": True, "left_menu": False}})
+    check("手柄控制/作废两次确认",
+          seg3.discard_requested and stop3.is_set())
+
+
+def test_segment_control() -> None:
+    """Multi-segment keys: space stops, d twice discards, cooldown eats repeat."""
+
+    class _FakeKeys:
+        def __init__(self, keys: list[bytes]) -> None:
+            self.keys = list(keys)
+            self.flush_count = 0
+
+        def read(self, _timeout: float = 0.0) -> bytes | None:
+            return self.keys.pop(0) if self.keys else None
+
+        def flush(self) -> None:
+            self.flush_count += 1
+
+    now = [10.0]
+    stop = threading.Event()
+    keys = _FakeKeys([b" "])
+    control = SegmentControl(
+        stop, keys, clock=lambda: now[0]  # type: ignore[arg-type]
+    )
+    control.start()
+    check("多段/开始时空格冷却内忽略按键", control.poll() is None and not stop.is_set())
+    now[0] += 0.5
+    keys.keys.append(b" ")
+    control.poll()
+    check("多段/空格结束本段", stop.is_set() and not control.discard_requested)
+
+    now = [20.0]
+    stop = threading.Event()
+    keys = _FakeKeys([b"d"])
+    control = SegmentControl(
+        stop, keys, clock=lambda: now[0]  # type: ignore[arg-type]
+    )
+    control.start()
+    now[0] += 0.5
+    control.poll()
+    check("多段/d 一次只进入确认态", not stop.is_set() and control.discard_armed_at is not None)
+    now[0] += 0.1
+    keys.keys.append(b"d")
+    control.poll()
+    check("多段/d 连按太快不确认（防按键重复）", not control.discard_requested)
+    now[0] += 0.2
+    keys.keys.append(b"d")
+    control.poll()
+    check(
+        "多段/d 两次确认作废本段",
+        stop.is_set() and control.discard_requested,
+    )
+
+    now = [30.0]
+    stop = threading.Event()
+    keys = _FakeKeys([b"d"])
+    control = SegmentControl(
+        stop, keys, clock=lambda: now[0]  # type: ignore[arg-type]
+    )
+    control.start()
+    now[0] += 0.5
+    control.poll()
+    now[0] += 4.0
+    keys.keys.append(b"d")
+    control.poll()
+    check(
+        "多段/d 确认超时后需重新确认",
+        not stop.is_set() and control.discard_armed_at == now[0],
+    )
+
+
+
+
+def test_segment_prime() -> None:
+    """Segment start drops warm-up buffers and waits for a fresh Quest sample."""
+    class _FakePoller:
+        samples = 5
+        valid_samples = 5
+        failure = None
+
+    class _FakeHand:
+        def __init__(self, frames: Any) -> None:
+            self.frames = frames
+
+    import queue as queue_module
+
+    frames: queue_module.Queue[dict[str, Any]] = queue_module.Queue()
+    for index in range(3):
+        frames.put({"index": index})
+    stream = TimedStream(max_samples=10)
+    stream.push(TimedSample(data={"sequence": 5, "n": 1}))
+    ctx = types.SimpleNamespace(
+        poller=_FakePoller(),
+        quest_stream=stream,
+        hand_collector=_FakeHand(frames),
+        controller=None,
+    )
+
+    def push_fresh() -> None:
+        ctx.poller.samples = 6
+        stream.push(TimedSample(data={"sequence": 6, "n": 2}))
+
+    timer = threading.Timer(0.02, push_fresh)
+    timer.start()
+    STOP_EVENT.clear()
+    try:
+        hand_startup, quest_startup, floor = prime_startup_buffers(ctx)
+    finally:
+        timer.cancel()
+        STOP_EVENT.clear()
+    check(
+        "多段/段首丢弃相机预热期手套帧",
+        hand_startup == 3,
+        str(hand_startup),
+    )
+    check(
+        "多段/段首丢弃相机预热期 Quest 样本",
+        quest_startup == 1,
+        str(quest_startup),
+    )
+    check(
+        "多段/段首等待一条新 Quest 样本并设置 sequence floor",
+        floor == 6 and stream.latest() is not None
+        and int(stream.latest().data.get("sequence") or 0) == 6,
+        f"floor={floor} latest={stream.latest()}",
+    )
+
+
+def test_segment_stop() -> None:
+    """deadline ends only the segment; a queued-boundary drain writes what is there."""
+    import queue as queue_module
+
+    class _FakeRecorder:
+        def __init__(self) -> None:
+            self.hands: list[dict[str, int]] = []
+            self.quests = 0
+            self.pose_source = "controller"
+            self.pose_side = "right"
+            self.joint_capacity = 26
+
+        def write_cap(self, hand: dict[str, int]) -> None:
+            self.hands.append(hand)
+
+        def write_quest(self, _row: dict[str, object]) -> None:
+            self.quests += 1
+
+        @property
+        def cap_total(self) -> int:
+            return len(self.hands)
+
+        @property
+        def quest_total(self) -> int:
+            return self.quests
+
+    class _FakeHand:
+        def __init__(self, frames: Any) -> None:
+            self.frames = frames
+
+    class _FakeQuest:
+        def drain(self) -> list[object]:
+            return []
+
+    frames: queue_module.Queue[dict[str, int]] = queue_module.Queue()
+    for index in range(4):
+        frames.put({"index": index})
+    recorder = _FakeRecorder()
+    segment_stop = threading.Event()
+    STOP_EVENT.clear()
+    try:
+        pump_and_record(
+            recorder,  # type: ignore[arg-type]
+            _FakeHand(frames),  # type: ignore[arg-type]
+            _FakeQuest(),  # type: ignore[arg-type]
+            0,
+            deadline=time.monotonic() + 0.05,
+            segment_stop=segment_stop,
+        )
+    finally:
+        STOP_EVENT.clear()
+    check(
+        "多段/deadline 只结束本段，不结束整场",
+        segment_stop.is_set() and not STOP_EVENT.is_set(),
+    )
+
+    # A stop that is already requested must not consume queued rows.
+    frames.put({"index": 99})
+    recorder = _FakeRecorder()
+    segment_stop = threading.Event()
+    segment_stop.set()
+    pump_and_record(
+        recorder,  # type: ignore[arg-type]
+        _FakeHand(frames),  # type: ignore[arg-type]
+        _FakeQuest(),  # type: ignore[arg-type]
+        0,
+        segment_stop=segment_stop,
+    )
+    check("多段/段停止标志先于取帧检查", len(recorder.hands) == 0)
+
+    # Boundary drain: exactly the queued rows, not the next live frame.
+    frames = queue_module.Queue()
+    for index in range(3):
+        frames.put({"index": index})
+    recorder = _FakeRecorder()
+    written = drain_queued(
+        recorder,  # type: ignore[arg-type]
+        _FakeHand(frames),  # type: ignore[arg-type]
+        _FakeQuest(),  # type: ignore[arg-type]
+        None,
+    )
+    check(
+        "多段/段尾只写停止瞬间队列里的行",
+        written == 3 and [row["index"] for row in recorder.hands] == [0, 1, 2],
+        str([row["index"] for row in recorder.hands]),
+    )
+
+
 def test_start_gate() -> None:
     """Sticky selected-pose readiness + T3 warn-only; no hardware."""
     import collect_cap
@@ -2241,7 +2599,7 @@ def test_start_gate() -> None:
     )
     hand = _FakeHand()
     stream = TimedStream(max_samples=10)
-    gate = StartGate(gate_args, None, stream, hand, [], [])
+    gate = StartGate(gate_args, None, stream, hand, None)
     check("启动闸门/手套还没出帧不就绪", not gate.refresh())
     for _ in range(10):
         hand.frames.put(
@@ -2250,17 +2608,13 @@ def test_start_gate() -> None:
         hand.callback_count += 1
     check("启动闸门/手套连续出帧即就绪", gate.refresh())
 
-    # Cameras must start only after Quest/glove are ready. If is_ready (which
-    # includes the cameras) were the launch trigger, the gate would deadlock.
-    cam = _FakeCamera("cam0", progress=0)
+    # Multi-segment mode: the standby gate never starts cameras (each segment
+    # starts its own after the key). No-wait still returns one StandbyInfo.
     hand = _FakeHand()
     gate = StartGate(
-        gate_args, None, TimedStream(max_samples=10), hand, [cam], []
+        gate_args, None, TimedStream(max_samples=10), hand, None
     )
-    check(
-        "启动闸门/相机在源就绪前不启动",
-        not gate.is_ready() and not cam.started,
-    )
+    check("启动闸门/待机期不启动相机（源就绪即可）", not gate.is_ready())
     for _ in range(10):
         hand.frames.put(
             {"timestamp_monotonic_ns": time.monotonic_ns()}
@@ -2268,11 +2622,12 @@ def test_start_gate() -> None:
         hand.callback_count += 1
     info = gate.wait()
     check(
-        "启动闸门/源就绪后启动相机并完成（无死锁）",
-        cam.started
-        and info is not None
-        and info.camera_first_frame_s.get("cam0") is not None,
-        f"started={cam.started} info={info is not None}",
+        "启动闸门/no-wait 返回待机信息并丢弃待机帧",
+        info is not None
+        and info.auto_start
+        and info.hand_discarded >= 10,
+        f"info={info is not None} discarded="
+        f"{info.hand_discarded if info is not None else 'n/a'}",
     )
 
     # The poller's deque can hold samples frozen before the gate; they must not
@@ -2285,7 +2640,7 @@ def test_start_gate() -> None:
     for _ in range(10):
         hand.frames.put({"timestamp_monotonic_ns": time.monotonic_ns()})
         hand.callback_count += 1
-    gate = StartGate(gate_args, poller, stream, hand, [], [])
+    gate = StartGate(gate_args, poller, stream, hand, None)
     gate.refresh()
     check(
         "启动闸门/待机缓冲不锚定冻结位姿",
@@ -2509,6 +2864,12 @@ def main() -> int:
         run_case("手别选择", test_pose_side_selection, tmp_root)
         run_case("启动失败工件", test_startup_failure, tmp_root)
         run_case("三源运行期检查", test_runtime_monitor)
+        run_case("多段按键控制", test_segment_control)
+        run_case("手柄按键控制", test_controller_control)
+        run_case("多设备 IP 缓存", test_quest_ip_store, tmp_root)
+        run_case("手柄侧解析", test_resolve_control_side)
+        run_case("多段段首缓冲", test_segment_prime)
+        run_case("多段停止", test_segment_stop)
         run_case("启动闸门与位姿冻结", test_start_gate)
         run_case("启动闸门 sequence floor", test_quest_sequence_floor, tmp_root)
         run_case("无线 ADB", test_wireless_adb)
@@ -2517,6 +2878,7 @@ def main() -> int:
             run_case("相机预览", test_camera_preview, tmp_root)
         else:
             skip("相机命令 / 相机预览", "本机找不到 ffprobe（这两组验的是 ffmpeg 命令拼装，需要在装好 ffmpeg+ffprobe 的环境跑）")
+        run_case("可视化批量发现", test_visualize_batch, tmp_root)
         run_case("可视化", test_visualize, tmp_root)
         run_case("可视化分布力", test_visualize_distribution, tmp_root)
         run_case("示意布局", test_schematic_layout)

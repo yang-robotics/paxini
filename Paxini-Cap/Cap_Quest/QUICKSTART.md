@@ -53,23 +53,33 @@ python3.10 capture/collect_cap.py --list-devices
 不插 USB 线：头显先开 Wireless debugging，然后加 `--quest-wireless --start-pc-service`；
 单独配对用 `python3.10 capture/quest3.py --pair`。更细的步骤见 [`README.md`](README.md) §1.1。
 
+多台 Quest（3 / 3S）轮流用即可：IP 按设备序列号分存，换机自动用对的；同时插多台用
+`--serial <序列号>` 指定。
+
 ## 3. 采集
 
 ```bash
 sudo timedatectl set-ntp false          # 采集期间不要被校时 step 打断时间轴
 
-python3.10 capture/collect_cap.py \
-  --duration 60 \
-  --start-pc-service
+python3.10 capture/collect_cap.py --start-pc-service
 ```
 
-终端打印「准备完毕」后**按任意一个键**开始；`data.h5` 只在按键后创建，相机在按键前就
-在录（长度见 `manifest.cameras.*.pre_roll_s`，就绪后越早按越短）。`--duration` 从按键那刻算。
+终端打印「准备完毕」后按**空格或手柄开始键**开始第 1 段：程序先起相机、等每路首帧
+（1–2.5 s），然后才创建 `data.h5` 开始写行；按键到首帧之间不写数据，段首没有丢帧。
 
-- 非 TTY（nohup/管道）用 `--no-wait`，就绪后自动开始。
+- 手柄控制默认用**未作位姿源**的那只手柄：`X`（左）/`A`（右）开始结束，`Y`/`B`
+  作废，`left_menu`/`right_menu` 中止；`--control-side` 可改。键盘仍作后备。
+- 再按**开始键**结束本段，回到待机；换物体/摆姿势后可再开始下一段。
+  `--duration 60` 是**每段**最长 60 秒，到点自动结束本段，不是整场。
+- 段内连按**两次作废键**（`d` 或手柄 `Y`/`B`）作废本段并删除该段目录。
+- 结束整场按一次 **menu 或 `Ctrl+C`**：录制中会先正常收尾当前段，待机中直接退出；
+  30 秒不退再按一次强制结束。
+- 非 TTY（nohup/管道）：有 Quest 就用手柄控制；`--no-quest` 时用 `--no-wait` 自动开始且**只采一段**。
 - 不戴头显加 `--no-quest`；只录一路加 `--camera-mode cam0`；边采边看加 `--view`。
-- 停止只按一次 `Ctrl+C`，等它写完 `manifest.json`；30 秒不退再按一次强制结束。
 - 三路都配置后，任何一路断流都会中止整场，原因见 `manifest.runtime.abort_reason`。
+
+每段是一个独立的 `data_*` 目录；同一场会话的多段用 `manifest.session.run_id` 和
+`segment_index` 关联，下游 Align 仍逐目录处理。
 
 采完开回 NTP：`sudo timedatectl set-ntp true`。
 
@@ -101,11 +111,12 @@ format 5 host 列、相机 `duplicate_timestamps`、Align 去重和退出码等�
 ## 5. 回放（可选）
 
 ```bash
-RUN=$(find ../Recordings -maxdepth 2 -name data.h5 -printf '%T@ %h\n' \
-  | sort -nr | head -1 | cut -d' ' -f2-)
-python3.10 viewer/visualize.py "$RUN" --html
-xdg-open "$RUN/viewer.html"
+python3.10 viewer/visualize.py ../Recordings --html --open
 ```
+
+- 给**单个采集目录**（含 `data.h5`）只渲染那一份；给 **`../Recordings`** 则给所有
+  `data_*` 各生成一份 `viewer.html`，`--open` 只打开最近一次采集的那份。
+- 去掉 `--open` 只生成不打开；不带 `--html` 仍是窗口模式（批量时只开最近一次）。
 
 面板说明见 [`README.md`](README.md) §4.3；`xdg-open` 打不开就直接用浏览器打开该文件。
 
@@ -117,5 +128,7 @@ xdg-open "$RUN/viewer.html"
 | `PxCap3` 不是 True | 不是 `python3.10`，或 venv 漏了 `--system-site-packages` |
 | 相机 `fps_mode` 不认识 | ffmpeg < 5.0，装 5.0+ 或加 `--ffmpeg` |
 | Quest 起不来 | 查 PC Service、USB 调试授权、局域网、Tracking/Send；不戴就 `--no-quest` |
+| Quest `no permissions` | 缺 `2833` 的 udev 规则：建 `51-android-quest.rules`（`MODE="0666"`）→ `udevadm control --reload-rules && udevadm trigger` → 重插 → `adb kill-server && adb start-server`，见 README §1.1 |
+| Quest `unauthorized` | 戴上头显点“允许 USB 调试”（勾始终允许）；没弹框就先“撤销 USB 调试授权”再重插。别用 `sudo adb`（root 钥匙不同） |
 
 更多见 [`README.md`](README.md) §7。
