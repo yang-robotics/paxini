@@ -866,7 +866,7 @@ ls -l /dev/serial/by-id/ /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
 | `selftest.py` | 当前 **241 项全过**（含无线 ADB、USB 回退、Quest 有效性、三源运行期检查、多段按键控制/段首缓冲/段停止、手柄按键控制/手柄侧解析、多设备 IP 缓存、可视化批量发现、启动闸门/位姿冻结；装好 ffmpeg/ffprobe 的机器上不跳过相机组） |
 | `--list-devices` | 正常输出串口 / V4L2 节点 / ffmpeg |
 | 无设备时报错 | 退出码 **2**，诊断写输出目录父级的 `_startup_failures/<时间戳>_<原因>/`（默认 `Recordings/`），不创建 `data_*` 目录 / `data.h5` |
-| 相机延迟测量 | **两路都尚未实测**；任何旧路径的数都已经作废，不能沿用 |
+| 相机延迟测量 | **两路已实测**（2026-11-21，原生 V4L2）：cam0 **84.7** / cam1 **87.6** ms，台账 `latency/records/ifnot-ubuntu.yaml`；旧路径（WSL/DirectShow）的数一律作废 |
 | 假 SDK 驱动真实主循环（python3.10，5 秒） | 602 行、**120.0 Hz**、`verify` 为空、`alignment: none` |
 | 回调耗时（60 秒合成帧） | 均值 0.21 ms、最大 0.62 ms |
 | 文件体积（合成数据） | 3.6 KB/行 ≈ 1.57 GB/小时（120 Hz，444 点全量） |
