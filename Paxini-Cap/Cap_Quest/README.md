@@ -478,6 +478,26 @@ python3.10 viewer/visualize.py ../Recordings --html --open                # 全�
 `pose_6d` 是选定主位姿的紧凑表示：`x,y,z` 是米制位置，`qx,qy,qz,qw` 是姿态
 四元数；它不是手部 26 关节骨架，也不代表已经做过相机/手套空间外参标定。
 
+#### 对比 Quest 系统时差和 SDK 打戳时差
+
+先启动 PC Service，佩戴头显并在 XRoboToolkit 打开 Tracking 和 Send。用 USB ADB
+读系统时间，SDK 走正常采集链路。在本目录运行（WSL 可加
+`--adb /mnt/d/platform-tools/adb.exe` 使用 Windows 的 ADB）：
+
+```bash
+python3.10 diagnostics/compare_quest_clocks.py --serial <USB序列号> --duration 30
+```
+
+结果在 `clock_probe/compare_*/`。每次测量前后各取 60 次 ADB 往返，按最快 12 次
+的中点差取中位数，得到 Quest 系统时间减 PC 时间。假设每组内时差稳定，
+`bounds_ms` 为所有请求起止时刻给出的时差区间交集。两组间线性插值估算时差。
+PC 按 120 Hz 轮询，取 collect_sample 前后中点。仅统计首次读到的有效 SDK 戳。
+
+- `sdk_minus_host_ms` 为 SDK 戳减 PC 轮询中点。
+- `host_minus_corrected_sdk_ms` 为系统时差减上述打戳时差。若 SDK 使用 Quest
+  墙钟，正值表示 PC 较晚读到。这里混合了 SDK 时间定义、传输、缓存、轮询及
+  校时误差，不能单独量出预测时长。检查有效更新数和前后时差，若发生跳钟应重测。
+
 #### C8 时钟探针（可选；新采集已不需要）
 
 先运行独立探针。它只写 `clock_probe/run_<时间>/samples.jsonl` 和 `report.json`，
