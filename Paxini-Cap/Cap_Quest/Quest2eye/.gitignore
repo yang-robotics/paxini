@@ -1,0 +1,4 @@
+# Local calibration captures and results (images can be large)
+output/
+__pycache__/
+*.py[cod]
